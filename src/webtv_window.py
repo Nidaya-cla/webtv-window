@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""WebTV Window: лёгкое отдельное окно для веб-плеера IPTV (Qt WebEngine).
+
+- интерфейс сайта остаётся родным (внутри Chromium из Qt WebEngine);
+- cookies принудительно сохраняются на диск, у каждой учётной записи свой профиль;
+- автологин: подставляет логин/пароль, ставит «Запомнить меня», жмёт «Войти»;
+- капчу программа не обходит: ждёт, пока человек её пройдёт;
+- несколько учётных записей и переключение между ними (Ctrl+Shift+A);
+- --diag: диагностика (кодеки, форма входа, адреса запросов без query) с маскировкой секретов.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+__version__ = "0.3.0"
+APP_NAME = "webtv-window"
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / APP_NAME
+CONFIG_FILE = CONFIG_DIR / "config.json"
+DIAG_LOG = DATA_DIR / "diag.log"
+PROFILES_DIR = DATA_DIR / "profiles"
+
+# Флаги Chromium нужно задать до создания QApplication
+_flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+_flags += " --autoplay-policy=no-user-gesture-required"
+if hasattr(os, "geteuid") and os.geteuid() == 0:
+    _flags += " --no-sandbox"  # запуск под root (старый Kali), иначе Chromium не стартует
+os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
+
+from PyQt6.QtCore import QTimer, QUrl, Qt
+from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PyQt6.QtWebEngineCore import (
+    QWebEnginePage,
+    QWebEngineProfile,
+    QWebEngineSettings,
+    QWebEngineUrlRequestInterceptor,
+)
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+from PyQt6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QVBoxLayout,
+)
+
+
+# ---------------------------------------------------------------- конфиг
+def normalize_url(url):
+    url = (url or "").strip()
+    if url and "://" not in url:
+        url = "https://" + url
+    return url
+
+
+def site_domain(url):
+    host = urlsplit(url).hostname or ""
+    return ".".join(host.split(".")[-2:])
+
+
+def profile_key(login):
+    """Безопасное имя каталога профиля для логина."""
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", login)[:40]
+    if safe != login or not safe:
+        safe = (safe or "acc") + "-" + hashlib.sha1(login.encode("utf-8")).hexdigest()[:8]
+    return safe
+
+
+def load_config():
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        cfg = {}
+    if "accounts" not in cfg:  # миграция со старого формата {login, password}
+        accounts = []
+        if cfg.get("login") and cfg.get("password"):
+            accounts.append({"login": cfg["login"], "password": cfg["password"]})
+        cfg = {"url": cfg.get("url", ""), "accounts": accounts, "active": 0}
+    cfg.setdefault("url", "")
+    cfg.setdefault("active", 0)
+    if not (0 <= cfg["active"] < len(cfg["accounts"])):
+        cfg["active"] = 0
+    return cfg
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(CONFIG_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=1)
+    os.chmod(CONFIG_FILE, 0o600)
+
+
+# ---------------------------------------------------------------- диагностика
+_REDACT = [
+    (re.compile(r"(?i)((?:pass(?:word|wd)?|pwd|secret|token|api_?key|login|user)[A-Za-z_]*\s*[:=]\s*)[^\s;,&\"']+"), r"\1***"),
+    (re.compile(r"\b[0-9a-fA-F]{32,64}\b"), "<hash>"),
+]
+
+
+def redact(text):
+    for rx, rep in _REDACT:
+        text = rx.sub(rep, text)
+    return text
+
+
+def diag(msg):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(DIAG_LOG, "a", encoding="utf-8") as f:
+        f.write(time.strftime("%H:%M:%S ") + redact(msg) + "\n")
+
+
+class Interceptor(QWebEngineUrlRequestInterceptor):
+    """Пишет адреса запросов БЕЗ query-части (там могут быть токены)."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = set()
+
+    def interceptRequest(self, info):
+        u = info.requestUrl()
+        if u.scheme() in ("data", "blob", "qrc"):
+            return
+        key = (u.host(), u.path())
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        diag(f"REQ {info.requestMethod().data().decode()} {u.scheme()}://{u.host()}{u.path()}")
+
+
+class Page(QWebEnginePage):
+    def __init__(self, profile, parent, diag_mode, domain):
+        super().__init__(profile, parent)
+        self.diag_mode = diag_mode
+        self.domain = domain
+
+    def acceptNavigationRequest(self, url, nav_type, is_main_frame):
+        # внешние ссылки открываем в обычном браузере
+        host = url.host()
+        if (
+            is_main_frame
+            and nav_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked
+            and host
+            and self.domain
+            and not host.endswith(self.domain)
+        ):
+            QDesktopServices.openUrl(url)
+            return False
+        return super().acceptNavigationRequest(url, nav_type, is_main_frame)
+
+    def javaScriptConsoleMessage(self, level, message, line, source):
+        if self.diag_mode:
+            diag(f"JS-CONSOLE {message[:300]}")
+
+
+# ---------------------------------------------------------------- JS
+JS_AUTOLOGIN = r"""
+(function(login, pass){
+  function vis(el){
+    if(!el) return false;
+    var r = el.getBoundingClientRect(), cs = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+  }
+  function all(sel, root){ return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  var BTN = 'button, input[type=submit], input[type=button], [role=button]';
+  var LOGIN_RX = /^\s*(вход|войти|login|log in|sign in|enter)\s*$/i;
+  var pw = all('input[type=password]').filter(vis)[0];
+  if(!pw) return 'no-form';
+  // контейнер формы: <form> или ближайший предок, где есть видимая кнопка
+  var scope = pw.closest('form');
+  if(!scope){
+    scope = pw.parentElement;
+    for(var n = 0; n < 8 && scope && !all(BTN, scope).some(vis); n++) scope = scope.parentElement;
+  }
+  scope = scope || document.body;
+  var user = all('input', scope).filter(function(i){
+    var t = (i.type || 'text').toLowerCase();
+    return vis(i) && (t === 'text' || t === 'email' || t === 'tel');
+  })[0];
+  if(!user) return 'no-user-field';
+  function setv(el, v){
+    if(el.value === v) return;
+    var d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+    d.set.call(el, v);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+    el.dispatchEvent(new Event('change', {bubbles: true}));
+  }
+  setv(user, login);
+  setv(pw, pass);
+  // "Запомнить меня" - чтобы сайт выдал долгоживущую cookie
+  var rm = all('input[type=checkbox]', scope).filter(function(c){
+    var lab = (c.id + ' ' + c.name + ' ' + (c.labels && c.labels[0] ? c.labels[0].textContent : ''));
+    return vis(c) && /remember|запомни/i.test(lab);
+  })[0];
+  if(rm && !rm.checked) rm.click();
+  // капчу не обходим: ждём, пока человек её пройдёт
+  var hasCaptcha = document.querySelector('.h-captcha, .g-recaptcha, [data-sitekey], iframe[data-hcaptcha-widget-id], textarea[name$="captcha-response"]');
+  if(hasCaptcha){
+    var solved = all('textarea[name$="captcha-response"]').some(function(t){ return t.value && t.value.length > 0; });
+    if(!solved) return 'need-captcha';
+  }
+  var btns = all(BTN, scope).filter(vis);
+  var btn = btns.filter(function(b){ return LOGIN_RX.test(b.textContent || b.value || ''); })[0]
+         || btns.filter(function(b){ return b.type === 'submit'; })[0]
+         || btns[0];
+  if(!btn){  // кнопка-не-кнопка (div/a с текстом "Войти")
+    btn = all('div, a, span', scope).filter(function(e){ return vis(e) && e.children.length === 0 && LOGIN_RX.test(e.textContent || ''); })[0];
+  }
+  if(btn){ btn.click(); return 'submitted'; }
+  var form = pw.closest('form');
+  if(form && form.requestSubmit){ form.requestSubmit(); return 'submitted'; }
+  ['keydown', 'keypress', 'keyup'].forEach(function(n){
+    pw.dispatchEvent(new KeyboardEvent(n, {key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true}));
+  });
+  return 'submitted';
+})(%s, %s)
+"""
+
+JS_DIAG = r"""
+(function(){
+  var out = {};
+  out.ua = navigator.userAgent;
+  var v = document.createElement('video');
+  out.hls_native = v.canPlayType('application/vnd.apple.mpegurl');
+  out.mse = typeof MediaSource !== 'undefined';
+  if(out.mse){
+    ['video/mp4; codecs="avc1.64001f,mp4a.40.2"',
+     'video/mp4; codecs="hvc1.1.6.L93.B0"',
+     'video/mp4; codecs="hev1.1.6.L93.B0"',
+     'video/mp4; codecs="mp4a.40.2"',
+     'video/mp2t; codecs="avc1.64001f,mp4a.40.2"',
+     'video/webm; codecs="vp9"'].forEach(function(t){ out[t] = MediaSource.isTypeSupported(t); });
+  }
+  out.has_hlsjs = typeof Hls !== 'undefined';
+  out.password_inputs_visible = Array.prototype.slice.call(document.querySelectorAll('input[type=password]')).filter(function(e){
+    var r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).length;
+  out.cookie_names = document.cookie.split(';').map(function(c){ return c.split('=')[0].trim(); });
+  return JSON.stringify(out);
+})()
+"""
+
+
+# ---------------------------------------------------------------- диалоги
+class CredDialog(QDialog):
+    """Логин/пароль (и по желанию адрес плеера)."""
+
+    def __init__(self, parent=None, title="Учётная запись", text="", with_url=False,
+                 url="", login=""):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        lay = QVBoxLayout(self)
+        if text:
+            lay.addWidget(QLabel(text))
+        form = QFormLayout()
+        self.url = QLineEdit(url)
+        self.url.setPlaceholderText("https://адрес-веб-плеера/")
+        self.login = QLineEdit(login)
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.EchoMode.Password)
+        if with_url:
+            form.addRow("Адрес плеера:", self.url)
+        form.addRow("Логин:", self.login)
+        form.addRow("Пароль:", self.password)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.setMinimumWidth(380)
+
+
+class AccountsDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Учётные записи")
+        self.setMinimumWidth(380)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Выберите запись и нажмите «Войти под выбранной»."))
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _i: self.on_switch())
+        lay.addWidget(self.list)
+        row = QHBoxLayout()
+        for text, fn in (("Добавить", self.on_add), ("Изменить", self.on_edit),
+                         ("Удалить", self.on_delete)):
+            b = QPushButton(text)
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        lay.addLayout(row)
+        row2 = QHBoxLayout()
+        b = QPushButton("Адрес плеера…")
+        b.clicked.connect(self.on_url)
+        row2.addWidget(b)
+        b = QPushButton("Войти под выбранной")
+        b.setDefault(True)
+        b.clicked.connect(self.on_switch)
+        row2.addWidget(b)
+        b = QPushButton("Закрыть")
+        b.clicked.connect(self.accept)
+        row2.addWidget(b)
+        lay.addLayout(row2)
+        self.refresh()
+
+    def refresh(self):
+        cfg = self.win.cfg
+        self.list.clear()
+        for i, a in enumerate(cfg["accounts"]):
+            self.list.addItem(("● " if i == cfg["active"] else "   ") + a["login"])
+        if cfg["accounts"]:
+            self.list.setCurrentRow(cfg["active"])
+
+    def on_switch(self):
+        i = self.list.currentRow()
+        if i < 0:
+            return
+        self.accept()
+        self.win.switch_account(i)
+
+    def on_add(self):
+        d = CredDialog(self, "Новая учётная запись")
+        if d.exec() == QDialog.DialogCode.Accepted and d.login.text() and d.password.text():
+            self.win.cfg["accounts"].append({"login": d.login.text(), "password": d.password.text()})
+            save_config(self.win.cfg)
+            self.refresh()
+
+    def on_edit(self):
+        i = self.list.currentRow()
+        if i < 0:
+            return
+        old = self.win.cfg["accounts"][i]
+        d = CredDialog(self, "Изменить учётную запись",
+                       text="Введите новый пароль (логин можно оставить).", login=old["login"])
+        if d.exec() == QDialog.DialogCode.Accepted and d.login.text() and d.password.text():
+            self.win.cfg["accounts"][i] = {"login": d.login.text(), "password": d.password.text()}
+            save_config(self.win.cfg)
+            self.refresh()
+            if i == self.win.cfg["active"]:
+                self.win.switch_account(i)
+
+    def on_delete(self):
+        i = self.list.currentRow()
+        if i < 0:
+            return
+        acc = self.win.cfg["accounts"][i]
+        if QMessageBox.question(self, "Удалить", f"Удалить запись «{acc['login']}» и её cookies?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        was_active = i == self.win.cfg["active"]
+        del self.win.cfg["accounts"][i]
+        self.win.cfg["active"] = 0
+        save_config(self.win.cfg)
+        if was_active:
+            self.win.load_active()
+        shutil.rmtree(PROFILES_DIR / profile_key(acc["login"]), ignore_errors=True)
+        self.refresh()
+
+    def on_url(self):
+        text, ok = QInputDialog.getText(self, "Адрес плеера", "Адрес веб-плеера:",
+                                        text=self.win.cfg.get("url", ""))
+        text = normalize_url(text)
+        if ok and text:
+            self.win.cfg["url"] = text
+            save_config(self.win.cfg)
+            self.win.load_active()
+
+
+# ---------------------------------------------------------------- окно
+class Window(QMainWindow):
+    def __init__(self, args):
+        super().__init__()
+        self.args = args
+        self.cfg = load_config()
+        env_url = normalize_url(os.environ.get("WEBTV_URL", ""))
+        if env_url:
+            self.cfg["url"] = env_url
+        self.attempts = []          # времена отправок логина
+        self.last_attempt = 0.0
+        self.asking = False
+        self.diag_done = False
+        self.captcha_hint = False
+        self.profile = None
+        self.page = None
+        self.interceptor = Interceptor() if args.diag else None
+
+        self.setWindowTitle("WebTV")
+        self.resize(1280, 760)
+        self.view = QWebEngineView(self)
+        self.setCentralWidget(self.view)
+        self.statusBar().hide()
+
+        QShortcut(QKeySequence("F11"), self, activated=self.toggle_fullscreen)
+        QShortcut(QKeySequence("Ctrl+R"), self, activated=self.view.reload)
+        QShortcut(QKeySequence("F5"), self, activated=self.view.reload)
+        QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=self.manage_accounts)
+        QShortcut(QKeySequence("Ctrl+Shift+L"), self, activated=self.manage_accounts)
+        QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
+
+        if not self.cfg["url"] or not self.cfg["accounts"]:
+            if not self.first_setup():
+                sys.exit(0)
+
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.autologin_tick)
+        self.timer.start(2500)
+        self.load_active()
+
+    # --- первая настройка
+    def first_setup(self):
+        d = CredDialog(
+            self, "Первая настройка", with_url=True, url=self.cfg["url"],
+            text="Введите адрес веб-плеера, логин и пароль.\n"
+                 "Данные хранятся только на этом компьютере (файл с правами 600).")
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return False
+        url = normalize_url(d.url.text())
+        if not url or not d.login.text() or not d.password.text():
+            return False
+        self.cfg["url"] = url
+        self.cfg["accounts"] = [{"login": d.login.text(), "password": d.password.text()}]
+        self.cfg["active"] = 0
+        save_config(self.cfg)
+        return True
+
+    # --- учётные записи и профили
+    def current_account(self):
+        accs = self.cfg["accounts"]
+        return accs[self.cfg["active"]] if accs else None
+
+    def load_active(self):
+        """(Пере)создать профиль и страницу под активную запись и открыть сайт."""
+        acct = self.current_account()
+        key = profile_key(acct["login"]) if acct else "default"
+        base = PROFILES_DIR / key
+        base.mkdir(parents=True, exist_ok=True)
+        old_page, old_profile = self.page, self.profile
+
+        profile = QWebEngineProfile(f"wtw-{key}", self)
+        profile.setPersistentStoragePath(str(base / "storage"))
+        profile.setCachePath(str(base / "cache"))
+        # главное против "забывания" cookies: сохраняем и сессионные
+        profile.setPersistentCookiesPolicy(
+            QWebEngineProfile.PersistentCookiesPolicy.ForcePersistentCookies)
+        if self.interceptor:
+            profile.setUrlRequestInterceptor(self.interceptor)
+
+        page = Page(profile, self.view, self.args.diag, site_domain(self.cfg["url"]))
+        s = page.settings()
+        s.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
+        s.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+        page.fullScreenRequested.connect(self.on_fullscreen)
+        page.loadFinished.connect(self.on_loaded)
+        self.profile, self.page = profile, page
+        self.view.setPage(page)
+        self.setWindowTitle(f"WebTV - {acct['login']}" if acct else "WebTV")
+        self.attempts.clear()
+        self.last_attempt = 0.0
+        self.captcha_hint = False
+        self.statusBar().hide()
+        self.view.load(QUrl(self.cfg["url"]))
+
+        if old_page is not None:    # сначала страница, потом профиль
+            old_page.deleteLater()
+            QTimer.singleShot(1000, old_profile.deleteLater)
+
+    def switch_account(self, idx):
+        if not (0 <= idx < len(self.cfg["accounts"])):
+            return
+        self.cfg["active"] = idx
+        save_config(self.cfg)
+        self.load_active()
+
+    def manage_accounts(self):
+        if self.asking:
+            return
+        self.asking = True
+        try:
+            AccountsDialog(self).exec()
+        finally:
+            self.asking = False
+
+    # --- полный экран
+    def on_fullscreen(self, request):
+        request.accept()
+        if request.toggleOn():
+            self.showFullScreen()
+        else:
+            self.showNormal()
+
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showNormal()
+        else:
+            self.showFullScreen()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key.Key_Escape and self.isFullScreen():
+            self.page.triggerAction(QWebEnginePage.WebAction.ExitFullScreen)
+            self.showNormal()
+        else:
+            super().keyPressEvent(e)
+
+    # --- автологин
+    def autologin_tick(self):
+        acct = self.current_account()
+        if self.asking or not acct or self.page is None:
+            return
+        if time.time() - self.last_attempt < 6:
+            return
+        js = JS_AUTOLOGIN % (json.dumps(acct["login"]), json.dumps(acct["password"]))
+        self.page.runJavaScript(js, self.on_autologin_result)
+
+    def clear_hint(self):
+        if self.captcha_hint:
+            self.captcha_hint = False
+            self.statusBar().clearMessage()
+            self.statusBar().hide()
+
+    def on_autologin_result(self, res):
+        if res == "no-form":
+            self.attempts.clear()       # мы внутри, всё хорошо
+            self.clear_hint()
+            return
+        if res == "need-captcha":
+            if not self.captcha_hint:
+                self.captcha_hint = True
+                self.statusBar().show()
+                self.statusBar().showMessage(
+                    "Пройдите капчу (галочка «Я человек») - остальное сделаю сам")
+                self.raise_()
+                self.activateWindow()
+                if self.args.diag:
+                    diag("AUTOLOGIN waiting for captcha")
+            return
+        if res == "submitted":
+            now = time.time()
+            self.last_attempt = now
+            self.attempts = [t for t in self.attempts if now - t < 90] + [now]
+            self.clear_hint()
+            if self.args.diag:
+                diag(f"AUTOLOGIN submitted (#{len(self.attempts)})")
+            if len(self.attempts) >= 4:
+                self.attempts.clear()
+                QMessageBox.warning(
+                    self, "Вход не удался",
+                    "Сайт не принял логин/пароль или форма устроена иначе.\n"
+                    "Проверьте данные в окне «Учётные записи» (Ctrl+Shift+A).")
+                self.manage_accounts()
+        elif self.args.diag:
+            diag(f"AUTOLOGIN result: {res}")
+
+    # --- после загрузки
+    def on_loaded(self, ok):
+        if self.args.diag and not self.diag_done:
+            self.diag_done = True
+            u = self.page.url()
+            diag(f"LOADED ok={ok} url={u.host()}{u.path()}")
+            QTimer.singleShot(6000, lambda: self.page.runJavaScript(
+                JS_DIAG, lambda r: diag("DIAG " + str(r))))
+
+
+def main():
+    ap = argparse.ArgumentParser(prog=APP_NAME)
+    ap.add_argument("--diag", action="store_true",
+                    help=f"писать диагностику (секреты маскируются) в {DIAG_LOG}")
+    ap.add_argument("--reset-login", action="store_true",
+                    help="удалить сохранённые настройки: адрес, логины и пароли")
+    ap.add_argument("--reset-cookies", action="store_true",
+                    help="стереть профили всех записей (cookies и кэш)")
+    ap.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
+    args, qt_args = ap.parse_known_args()
+
+    if args.reset_login and CONFIG_FILE.exists():
+        CONFIG_FILE.unlink()
+    if args.reset_cookies:
+        shutil.rmtree(PROFILES_DIR, ignore_errors=True)
+
+    app = QApplication([sys.argv[0]] + qt_args)
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName(APP_NAME)
+    w = Window(args)
+    w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

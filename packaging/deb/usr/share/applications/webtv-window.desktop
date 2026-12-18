@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=WebTV
+GenericName=Web IPTV player
+Comment=Веб-плеер IPTV в отдельном окне
+Exec=webtv-window
+Icon=webtv-window
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+StartupWMClass=webtv-window
+StartupNotify=true

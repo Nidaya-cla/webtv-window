@@ -1,0 +1,22 @@
+#!/bin/sh
+# Убирает ярлыки с рабочих столов при удалении пакета.
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+        users="$SUDO_USER"
+    else
+        users=$(getent passwd | awk -F: '$3>=1000 && $3<65534 {print $1}')
+    fi
+    for u in $users; do
+        home=$(getent passwd "$u" | cut -d: -f6)
+        [ -d "$home" ] || continue
+        desk=""
+        if [ -f "$home/.config/user-dirs.dirs" ]; then
+            desk=$(HOME="$home" sh -c '. "$HOME/.config/user-dirs.dirs" 2>/dev/null; echo "$XDG_DESKTOP_DIR"') || desk=""
+        fi
+        [ -n "$desk" ] || desk="$home/Desktop"
+        rm -f "$desk/webtv-window.desktop"
+    done
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q || true
+fi
+exit 0

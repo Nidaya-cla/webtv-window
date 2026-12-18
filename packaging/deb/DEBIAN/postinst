@@ -1,0 +1,38 @@
+#!/bin/sh
+# Кладёт ярлык на рабочий стол пользователя(ей) и обновляет кэш меню.
+set -e
+DESKTOP_FILE=/usr/share/applications/webtv-window.desktop
+
+if [ "$1" = "configure" ]; then
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q || true
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor 2>/dev/null || true
+
+    # кому ставим: тот, кто запустил sudo, иначе все обычные пользователи
+    if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ]; then
+        users="$SUDO_USER"
+    else
+        users=$(getent passwd | awk -F: '$3>=1000 && $3<65534 {print $1}')
+    fi
+
+    for u in $users; do
+        home=$(getent passwd "$u" | cut -d: -f6)
+        [ -d "$home" ] || continue
+        desk=""
+        if [ -f "$home/.config/user-dirs.dirs" ]; then
+            desk=$(HOME="$home" sh -c '. "$HOME/.config/user-dirs.dirs" 2>/dev/null; echo "$XDG_DESKTOP_DIR"') || desk=""
+        fi
+        [ -n "$desk" ] || desk="$home/Desktop"
+        [ -d "$desk" ] || continue
+        f="$desk/webtv-window.desktop"
+        cp "$DESKTOP_FILE" "$f"
+        chown "$u": "$f" 2>/dev/null || true
+        chmod 755 "$f"
+        # "доверенный" ярлык для Xfce / GNOME Files (если не получится - ничего страшного)
+        if command -v gio >/dev/null 2>&1; then
+            sum=$(sha256sum "$f" | cut -d' ' -f1)
+            runuser -u "$u" -- gio set "$f" metadata::trusted true >/dev/null 2>&1 || true
+            runuser -u "$u" -- gio set "$f" metadata::xfce-exe-checksum "$sum" >/dev/null 2>&1 || true
+        fi
+    done
+fi
+exit 0
