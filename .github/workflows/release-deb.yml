@@ -1,0 +1,30 @@
+name: Build .deb for release
+
+# При публикации релиза собирает пакет и прикладывает его к релизу.
+# Можно запустить вручную: Actions -> Build .deb for release -> Run workflow (указать тег).
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Тег релиза, к которому приложить .deb (например v0.3.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+      - name: Сборка пакета
+        run: ./build-deb.sh
+      - name: Приложить .deb к релизу
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/*.deb --clobber --repo "$GITHUB_REPOSITORY"

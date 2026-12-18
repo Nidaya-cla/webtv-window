@@ -1,4 +1,6 @@
-# WebTV Window
+# Alla ya v bar (WebTV Window)
+
+<p align="center"><img src="assets/icon.png" width="128" alt="иконка"></p>
 
 Лёгкое отдельное окно для **веб-плеера IPTV** на Qt WebEngine. Вместо целого браузера или тяжёлого Electron-приложения вы запускаете маленькую программу, внутри которой открывается ваш веб-плеер в его родном интерфейсе.
 
@@ -22,8 +24,8 @@
 ### Из готового релиза (рекомендуется)
 
 ```
-wget https://github.com/Nidaya-cla/webtv-window/releases/download/v0.3.0/webtv-window_0.3.0_all.deb
-sudo apt install ./webtv-window_0.3.0_all.deb
+wget https://github.com/Nidaya-cla/webtv-window/releases/download/v0.3.1/webtv-window_0.3.1_all.deb
+sudo apt install ./webtv-window_0.3.1_all.deb
 ```
 
 Все версии: [Releases](https://github.com/Nidaya-cla/webtv-window/releases). Пакет сам подтянет `python3-pyqt6`, `python3-pyqt6.qtwebengine` и `libxcb-cursor0`. Запускайте установку через `sudo`: ярлык на рабочий стол получит тот, кто её запустил.
@@ -50,7 +52,7 @@ sudo apt remove webtv-window
 
 ## Первый запуск
 
-Запустите **WebTV** из меню приложений (или командой `webtv-window`). Программа спросит:
+Запустите **Alla ya v bar** из меню приложений (или командой `webtv-window`). Программа спросит:
 
 1. адрес веб-плеера (например, `https://player.example.com/`),
 2. логин,

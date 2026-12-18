@@ -19,7 +19,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
+APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
@@ -36,7 +37,7 @@ if hasattr(os, "geteuid") and os.geteuid() == 0:
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
 from PyQt6.QtCore import QTimer, QUrl, Qt
-from PyQt6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage,
     QWebEngineProfile,
@@ -400,7 +401,7 @@ class Window(QMainWindow):
         self.page = None
         self.interceptor = Interceptor() if args.diag else None
 
-        self.setWindowTitle("WebTV")
+        self.setWindowTitle(APP_TITLE)
         self.resize(1280, 760)
         self.view = QWebEngineView(self)
         self.setCentralWidget(self.view)
@@ -469,7 +470,7 @@ class Window(QMainWindow):
         page.loadFinished.connect(self.on_loaded)
         self.profile, self.page = profile, page
         self.view.setPage(page)
-        self.setWindowTitle(f"WebTV - {acct['login']}" if acct else "WebTV")
+        self.setWindowTitle(f"{APP_TITLE} - {acct['login']}" if acct else APP_TITLE)
         self.attempts.clear()
         self.last_attempt = 0.0
         self.captcha_hint = False
@@ -595,6 +596,7 @@ def main():
     app = QApplication([sys.argv[0]] + qt_args)
     app.setApplicationName(APP_NAME)
     app.setDesktopFileName(APP_NAME)
+    app.setWindowIcon(QIcon.fromTheme(APP_NAME))
     w = Window(args)
     w.show()
     sys.exit(app.exec())
