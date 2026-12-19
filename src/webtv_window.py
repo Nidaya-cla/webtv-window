@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
 
@@ -41,6 +41,7 @@ from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage,
     QWebEngineProfile,
+    QWebEngineScript,
     QWebEngineSettings,
     QWebEngineUrlRequestInterceptor,
 )
@@ -168,6 +169,29 @@ class Page(QWebEnginePage):
     def javaScriptConsoleMessage(self, level, message, line, source):
         if self.diag_mode:
             diag(f"JS-CONSOLE {message[:300]}")
+
+
+# ---------------------------------------------------------------- дополнения для плеера
+def build_extras_script(cfg, diag_mode):
+    """Скрипт inject/player_extras.js: память последней передачи и шкала передачи.
+    Сам включается только на страницах с нужным API плеера."""
+    here = Path(__file__).resolve().parent
+    for path in (here / "inject" / "player_extras.js",
+                 Path("/usr/lib/webtv-window/inject/player_extras.js")):
+        if path.exists():
+            break
+    else:
+        return None
+    opts = {"resume": bool(cfg.get("resume", True)),
+            "programBar": bool(cfg.get("program_bar", True)),
+            "debug": bool(diag_mode)}
+    script = QWebEngineScript()
+    script.setName("wtw-extras")
+    script.setSourceCode("window.__WTW_OPTS = " + json.dumps(opts) + ";\n" + path.read_text(encoding="utf-8"))
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+    script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+    script.setRunsOnSubFrames(False)
+    return script
 
 
 # ---------------------------------------------------------------- JS
@@ -412,6 +436,7 @@ class Window(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self.view.reload)
         QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=self.manage_accounts)
         QShortcut(QKeySequence("Ctrl+Shift+L"), self, activated=self.manage_accounts)
+        QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_program_bar)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
 
         if not self.cfg["url"] or not self.cfg["accounts"]:
@@ -466,6 +491,9 @@ class Window(QMainWindow):
         s = page.settings()
         s.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
         s.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
+        extras = build_extras_script(self.cfg, self.args.diag)
+        if extras is not None:
+            page.scripts().insert(extras)
         page.fullScreenRequested.connect(self.on_fullscreen)
         page.loadFinished.connect(self.on_loaded)
         self.profile, self.page = profile, page
@@ -496,6 +524,17 @@ class Window(QMainWindow):
             AccountsDialog(self).exec()
         finally:
             self.asking = False
+
+    def toggle_program_bar(self):
+        """Включить/выключить шкалу передачи (если страница её поддерживает)."""
+        if self.page is not None:
+            self.page.runJavaScript(
+                "window.__wtwToggleBar ? window.__wtwToggleBar() : 'n/a'",
+                lambda r: self.statusBar().showMessage(f"Шкала передачи: {r}", 2500)
+                if r in ("on", "off") else None)
+            if not self.statusBar().isVisible():
+                self.statusBar().show()
+                QTimer.singleShot(2600, lambda: None if self.captcha_hint else self.statusBar().hide())
 
     # --- полный экран
     def on_fullscreen(self, request):

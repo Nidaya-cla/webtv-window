@@ -11,6 +11,8 @@ sed "s/@VERSION@/$VERSION/" packaging/deb/DEBIAN/control.in > "$STAGE/DEBIAN/con
 rm -f "$STAGE/DEBIAN/control.in"
 mkdir -p "$STAGE/usr/lib/webtv-window"
 install -m 755 src/webtv_window.py "$STAGE/usr/lib/webtv-window/webtv_window.py"
+mkdir -p "$STAGE/usr/lib/webtv-window/inject"
+install -m 644 src/inject/*.js "$STAGE/usr/lib/webtv-window/inject/"
 chmod 755 "$STAGE/DEBIAN/postinst" "$STAGE/DEBIAN/postrm" "$STAGE/usr/bin/webtv-window"
 
 mkdir -p dist
