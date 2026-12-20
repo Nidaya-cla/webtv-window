@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
 
@@ -36,7 +36,7 @@ if hasattr(os, "geteuid") and os.geteuid() == 0:
     _flags += " --no-sandbox"  # запуск под root (старый Kali), иначе Chromium не стартует
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
-from PyQt6.QtCore import QTimer, QUrl, Qt
+from PyQt6.QtCore import QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage,
@@ -59,6 +59,7 @@ from PyQt6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QTextBrowser,
     QVBoxLayout,
 )
 
@@ -146,7 +147,13 @@ class Interceptor(QWebEngineUrlRequestInterceptor):
         diag(f"REQ {info.requestMethod().data().decode()} {u.scheme()}://{u.host()}{u.path()}")
 
 
+WTW_MARK = "\u0001WTW\u0001"
+
+
 class Page(QWebEnginePage):
+    programTitle = pyqtSignal(str)   # название текущей передачи (из вставки в страницу)
+    command = pyqtSignal(str)        # fs, fs-off, help
+
     def __init__(self, profile, parent, diag_mode, domain):
         super().__init__(profile, parent)
         self.diag_mode = diag_mode
@@ -167,6 +174,13 @@ class Page(QWebEnginePage):
         return super().acceptNavigationRequest(url, nav_type, is_main_frame)
 
     def javaScriptConsoleMessage(self, level, message, line, source):
+        if message.startswith(WTW_MARK):
+            kind, _, payload = message[len(WTW_MARK):].partition("\u0001")
+            if kind == "title":
+                self.programTitle.emit(payload)
+            elif kind == "cmd":
+                self.command.emit(payload)
+            return
         if self.diag_mode:
             diag(f"JS-CONSOLE {message[:300]}")
 
@@ -184,6 +198,7 @@ def build_extras_script(cfg, diag_mode):
         return None
     opts = {"resume": bool(cfg.get("resume", True)),
             "programBar": bool(cfg.get("program_bar", True)),
+            "hotkeys": bool(cfg.get("hotkeys", True)),
             "debug": bool(diag_mode)}
     script = QWebEngineScript()
     script.setName("wtw-extras")
@@ -407,6 +422,50 @@ class AccountsDialog(QDialog):
             self.win.load_active()
 
 
+HELP_HTML = """
+<h3 style="margin-top:0">Клавиши</h3>
+<table cellspacing="4">
+<tr><td><b>&larr; / &rarr;</b></td><td>перемотка &minus;10 / +10 секунд (удерживайте для непрерывной перемотки)</td></tr>
+<tr><td><b>&uarr; / &darr;</b></td><td>громкость выше / ниже</td></tr>
+<tr><td><b>Ctrl + &larr;</b></td><td>предыдущая передача канала (архив)</td></tr>
+<tr><td><b>Ctrl + &rarr;</b></td><td>следующая передача; после последней архивной включается прямой эфир; в эфире не работает</td></tr>
+<tr><td><b>Ctrl + &uarr; / &darr;</b></td><td>предыдущий / следующий канал в списке</td></tr>
+<tr><td><b>F11</b> или двойной клик по видео</td><td>полный экран (<b>Esc</b> &mdash; выйти)</td></tr>
+<tr><td><b>Ctrl + B</b></td><td>шкала передачи вкл/выкл</td></tr>
+<tr><td><b>Ctrl + Shift + A</b></td><td>учётные записи и адрес плеера</td></tr>
+<tr><td><b>F5</b> / <b>Ctrl + R</b></td><td>перезагрузить страницу</td></tr>
+<tr><td><b>F1</b></td><td>эта справка</td></tr>
+<tr><td><b>Ctrl + Q</b></td><td>выход</td></tr>
+</table>
+<h3>Мышь</h3>
+<table cellspacing="4">
+<tr><td><b>Колесо над видео</b></td><td>громкость (над списками колесо прокручивает списки)</td></tr>
+<tr><td><b>Клик по шкале под видео</b></td><td>перемотка в нужное место передачи</td></tr>
+<tr><td><b>Двойной клик по видео</b></td><td>полный экран</td></tr>
+<tr><td><b>Кнопка &laquo;?&raquo; в шапке</b></td><td>эта справка</td></tr>
+</table>
+<p style="color:#666">Пульт с D-pad работает как стрелки. Перемотка и переключение передач действуют в пределах доступной части потока.</p>
+"""
+
+
+class HelpDialog(QDialog):
+    """Небольшое немодальное окно справки: ничего в основном окне не меняет."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Справка")
+        self.setModal(False)
+        lay = QVBoxLayout(self)
+        view = QTextBrowser()
+        view.setOpenLinks(False)
+        view.setHtml(HELP_HTML)
+        lay.addWidget(view)
+        b = QPushButton("Закрыть")
+        b.clicked.connect(self.close)
+        lay.addWidget(b)
+        self.resize(560, 480)
+
+
 # ---------------------------------------------------------------- окно
 class Window(QMainWindow):
     def __init__(self, args):
@@ -421,6 +480,8 @@ class Window(QMainWindow):
         self.asking = False
         self.diag_done = False
         self.captcha_hint = False
+        self.program_title = ""
+        self.help_dialog = None
         self.profile = None
         self.page = None
         self.interceptor = Interceptor() if args.diag else None
@@ -437,6 +498,7 @@ class Window(QMainWindow):
         QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=self.manage_accounts)
         QShortcut(QKeySequence("Ctrl+Shift+L"), self, activated=self.manage_accounts)
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_program_bar)
+        QShortcut(QKeySequence("F1"), self, activated=self.show_help)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
 
         if not self.cfg["url"] or not self.cfg["accounts"]:
@@ -496,9 +558,12 @@ class Window(QMainWindow):
             page.scripts().insert(extras)
         page.fullScreenRequested.connect(self.on_fullscreen)
         page.loadFinished.connect(self.on_loaded)
+        page.programTitle.connect(self.on_program_title)
+        page.command.connect(self.on_page_command)
         self.profile, self.page = profile, page
         self.view.setPage(page)
-        self.setWindowTitle(f"{APP_TITLE} - {acct['login']}" if acct else APP_TITLE)
+        self.program_title = ""
+        self.update_window_title()
         self.attempts.clear()
         self.last_attempt = 0.0
         self.captcha_hint = False
@@ -545,15 +610,47 @@ class Window(QMainWindow):
             self.showNormal()
 
     def toggle_fullscreen(self):
-        if self.isFullScreen():
-            self.showNormal()
-        else:
+        self.set_fullscreen(not self.isFullScreen())
+
+    def set_fullscreen(self, on):
+        """Полный экран окна + режим «только видео» на странице (чтобы были видны шкала и подсказки)."""
+        if on:
             self.showFullScreen()
+        else:
+            self.showNormal()
+        if self.page is not None:
+            self.page.runJavaScript(
+                f"window.__wtwTheater && window.__wtwTheater({'true' if on else 'false'})")
+
+    def update_window_title(self):
+        acct = self.current_account()
+        base = self.program_title or APP_TITLE
+        self.setWindowTitle(f"{base} - {acct['login']}" if acct else base)
+
+    def on_program_title(self, title):
+        self.program_title = title.strip()
+        self.update_window_title()
+
+    def on_page_command(self, cmd):
+        if cmd == "fs":
+            self.toggle_fullscreen()
+        elif cmd == "fs-off":
+            if self.isFullScreen():
+                self.set_fullscreen(False)
+        elif cmd == "help":
+            self.show_help()
+
+    def show_help(self):
+        if self.help_dialog is None:
+            self.help_dialog = HelpDialog(self)
+        self.help_dialog.show()
+        self.help_dialog.raise_()
+        self.help_dialog.activateWindow()
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key.Key_Escape and self.isFullScreen():
             self.page.triggerAction(QWebEnginePage.WebAction.ExitFullScreen)
-            self.showNormal()
+            self.set_fullscreen(False)
         else:
             super().keyPressEvent(e)
 
@@ -608,6 +705,8 @@ class Window(QMainWindow):
 
     # --- после загрузки
     def on_loaded(self, ok):
+        if ok and self.isFullScreen():
+            QTimer.singleShot(1500, lambda: self.set_fullscreen(True))
         if self.args.diag and not self.diag_done:
             self.diag_done = True
             u = self.page.url()

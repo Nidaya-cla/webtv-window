@@ -5,16 +5,22 @@
  *     профиля и при следующем запуске открывает её; не нашлась - онлайн последнего канала.
  *  2. Шкала прогресса под видео показывает всю передачу целиком (по программе передач),
  *     а не окно загруженного куска; клик по шкале перематывает в пределах доступного.
- * Параметры приходят из window.__WTW_OPTS: {resume, programBar, debug}.
+ *  3. Управление: стрелки (±10 с, громкость), Ctrl+стрелки (передачи, каналы), колесо над видео (громкость),
+ *     двойной клик по видео (полный экран), подсветка текущей категории, текущая передача по центру списка,
+ *     кнопка справки, название передачи для заголовка окна.
+ * Параметры приходят из window.__WTW_OPTS: {resume, programBar, hotkeys, debug}.
  */
 (function () {
   'use strict';
   if (window.__wtwExtras) return;
   window.__wtwExtras = true;
 
-  var OPTS = Object.assign({ resume: true, programBar: true, debug: false }, window.__WTW_OPTS || {});
+  var OPTS = Object.assign({ resume: true, programBar: true, hotkeys: true, debug: false }, window.__WTW_OPTS || {});
+  var MARK = '\u0001WTW\u0001';
+  function emit(kind, payload) { console.log(MARK + kind + '\u0001' + (payload || '')); }
   var LS_KEY = 'wtw_last';
   var LS_BAR = 'wtw_bar_off';
+  var LS_VOL = 'wtw_volume';
 
   function log() {
     if (OPTS.debug) console.log.apply(console, ['WTW'].concat([].slice.call(arguments)));
@@ -40,6 +46,7 @@
   var restoring = false, abortRestore = false;
   var lastMode = null, lastModeAt = 0;
   var cur = { mode: null, rowId: null };     // что играет сейчас
+  var preferRowId = null;                      // строка передачи, которую держим по центру списка
 
   function getSaved() {
     try { return JSON.parse(localStorage.getItem(LS_KEY) || 'null'); } catch (e) { return null; }
@@ -91,6 +98,7 @@
     var _hps = window.hlsPlayStream;
     window.hlsPlayStream = function (url, poster) {
       lastMode = poster ? 'live' : 'archive';
+      if (poster) preferRowId = null;
       lastModeAt = Date.now();
       if (OPTS.debug) log('hlsPlayStream', lastMode, maskUrl(url));
       var r = _hps.apply(this, arguments);
@@ -149,7 +157,9 @@
             var ri = rowInfo(id);
             if (st.isNow && ri.isNow) return finish('program still on air, live');
             if (ri.dayKey && typeof window.showEpgDayTab === 'function') window.showEpgDayTab(ri.dayKey);
+            preferRowId = id;
             ri.row.click();
+            setTimeout(function () { centerRow(ri.row); }, 100);
             finish('archive ' + id);
           });
         });
@@ -189,10 +199,6 @@
     var h = hlsObj();
     if (h) {
       try {
-        var pd = h.playingDate;
-        if (pd instanceof Date && !isNaN(pd.getTime())) return { W: pd.getTime(), src: 'pdt' };
-      } catch (e) {}
-      try {
         var lv = h.levels && h.levels[h.currentLevel >= 0 ? h.currentLevel : 0];
         var det = (lv && lv.details) || h.latestLevelDetails, fr = det && det.fragments, t = v.currentTime;
         if (fr && fr.length) {
@@ -202,6 +208,10 @@
               return { W: f.programDateTime + (t - f.start) * 1000, src: 'pdt' };
           }
         }
+      } catch (e) {}
+      try {
+        var pd = h.playingDate;
+        if (pd instanceof Date && !isNaN(pd.getTime())) return { W: pd.getTime(), src: 'pdt' };
       } catch (e) {}
     }
     if (cur.mode === 'archive' && cur.rowId) {
@@ -240,8 +250,6 @@
     infoEl.innerHTML = '<span class="a"></span><span class="t"></span><span class="b"></span>';
     bar.parentNode.insertBefore(infoEl, bar.nextSibling);
     bar.addEventListener('click', onBarClick);
-    new MutationObserver(function () { rowsDirty = true; })
-      .observe(document.getElementById('epg-days-data-tabs') || document.body, { childList: true, subtree: false });
   }
   function barOff() {
     var bar = document.getElementById('progressBar');
@@ -250,29 +258,48 @@
     barState = null;
   }
 
-  function updateBar() {
-    if (!OPTS.programBar || localStorage.getItem(LS_BAR) === '1') return barOff();
-    var v = videoEl(), bar = document.getElementById('progressBar');
-    if (!v || !bar || !hlsObj() || !(v.readyState > 0)) return barOff();
-    ensureUi();
+  function computeProgram() {
+    var v = videoEl();
+    if (!v || !hlsObj() || !(v.readyState > 0)) return null;
     var pw = playbackWall(v);
-    if (!pw) return barOff();
+    if (!pw) return null;
     var rows = parseRows(), prog = null;
     for (var i = 0; i < rows.length; i++)
       if (rows[i].start <= pw.W && pw.W < rows[i].stop && (!prog || rows[i].start > prog.start)) prog = rows[i];
-    if (!prog) return barOff();
-    var pct = Math.max(0, Math.min(100, (pw.W - prog.start) / (prog.stop - prog.start) * 100));
+    return prog ? { prog: prog, W: pw.W, src: pw.src } : null;
+  }
+
+  var lastTitle = null;
+  function updateTitle(p) {
+    var t = '';
+    if (p) t = p.prog.title;
+    else if (hlsObj()) {
+      if (cur.mode === 'archive' && cur.rowId) { var ri = rowInfo(cur.rowId); t = ri ? ri.title : ''; }
+      else if (cur.mode === 'live') { var d = chanData(); t = (d.telecast && d.telecast.title) || ''; }
+    }
+    if (t !== lastTitle) { lastTitle = t; emit('title', t); }
+  }
+
+  function updateBar() {
+    var p = computeProgram();
+    updateTitle(p);
+    if (!OPTS.programBar || localStorage.getItem(LS_BAR) === '1') return barOff();
+    var bar = document.getElementById('progressBar');
+    if (!bar || !p) return barOff();
+    ensureUi();
+    var prog = p.prog, pct = Math.max(0, Math.min(100, (p.W - prog.start) / (prog.stop - prog.start) * 100));
     bar.classList.add('wtw-on');
     bar.style.setProperty('--wtw-pct', pct.toFixed(2) + '%');
     infoEl.classList.add('wtw-on');
-    infoEl.querySelector('.a').textContent = clock(prog.start) + '  ' + dur(pw.W - prog.start);
+    infoEl.querySelector('.a').textContent = clock(prog.start) + '  ' + dur(p.W - prog.start);
     infoEl.querySelector('.t').textContent = prog.title;
     infoEl.querySelector('.b').textContent = dur(prog.stop - prog.start) + '  ' + clock(prog.stop);
-    barState = { prog: prog, W: pw.W, src: pw.src };
+    barState = p;
+    var v = videoEl();
     if (OPTS.debug && Date.now() - lastDbg > 10000) {
       lastDbg = Date.now();
       var sk = v.seekable && v.seekable.length ? v.seekable.start(0).toFixed(0) + '..' + v.seekable.end(v.seekable.length - 1).toFixed(0) : 'none';
-      log('PROG', 'src=' + pw.src, 'mode=' + cur.mode, 'pct=' + pct.toFixed(1), 'cur=' + v.currentTime.toFixed(0),
+      log('PROG', 'src=' + p.src, 'mode=' + cur.mode, 'pct=' + pct.toFixed(1), 'cur=' + v.currentTime.toFixed(0),
           'dur=' + (isFinite(v.duration) ? v.duration.toFixed(0) : 'inf'), 'seekable=' + sk,
           'progLen=' + Math.round((prog.stop - prog.start) / 1000));
     }
@@ -304,12 +331,249 @@
     return off ? 'on' : 'off';
   };
 
+  /* ------------------------------------------------------------ OSD, громкость, перемотка */
+  var osdEl = null, osdTimer = null;
+  function osd(text, volumePct) {
+    if (!osdEl) {
+      osdEl = document.createElement('div');
+      osdEl.id = 'wtwOsd';
+      osdEl.style.cssText = 'position:fixed;z-index:2147483000;display:none;pointer-events:none;background:rgba(0,0,0,.72);' +
+        'color:#fff;padding:.5vmax .9vmax;border-radius:.5vmax;font:600 1.3vmax/1.25 sans-serif;max-width:60vw;';
+      document.body.appendChild(osdEl);
+    }
+    var v = videoEl(), r = v ? v.getBoundingClientRect() : null;
+    osdEl.style.left = (r && r.width ? r.left + r.width * 0.03 : 20) + 'px';
+    osdEl.style.top = (r && r.height ? r.top + r.height * 0.05 : 20) + 'px';
+    var html = String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\n/g, '<br>');
+    if (volumePct != null)
+      html += '<div style="margin-top:.4vmax;height:.4vmax;background:#555;border-radius:.2vmax"><div style="height:100%;border-radius:.2vmax;background:#4ade80;width:' +
+              Math.round(volumePct * 100) + '%"></div></div>';
+    osdEl.innerHTML = html;
+    osdEl.style.display = 'block';
+    clearTimeout(osdTimer);
+    osdTimer = setTimeout(function () { osdEl.style.display = 'none'; }, 1500);
+  }
+
+  var lastVolAt = 0;
+  function setVolume(delta) {
+    var v = videoEl();
+    if (!v) return;
+    var nv = Math.max(0, Math.min(1, Math.round((v.volume + delta) * 100) / 100));
+    if (delta > 0 && v.muted) v.muted = false;
+    v.volume = nv;
+    osd('Громкость ' + Math.round(nv * 100) + '%', nv);
+  }
+  function restoreVolume() {
+    var v = videoEl();
+    if (!v) return;
+    var saved = parseFloat(localStorage.getItem(LS_VOL));
+    if (isFinite(saved) && saved >= 0 && saved <= 1) v.volume = saved;
+    v.addEventListener('volumechange', function () { try { localStorage.setItem(LS_VOL, String(v.volume)); } catch (e) {} });
+  }
+
+  function seekBy(sec) {
+    var v = videoEl();
+    if (!v || !hlsObj()) return;
+    var m = v.currentTime + sec, s = v.seekable, edge = '';
+    if (s && s.length) {
+      var lo = s.start(0), hi = s.end(s.length - 1) - 0.5;
+      if (m < lo) { m = lo; edge = '\nначало доступного потока'; }
+      if (m > hi) { m = hi; edge = '\nпрямой эфир / конец потока'; }
+    } else if (isFinite(v.duration)) m = Math.max(0, Math.min(m, v.duration));
+    v.currentTime = m;
+    updateBar();
+    var pos = barState ? dur(barState.W - barState.prog.start) + ' / ' + dur(barState.prog.stop - barState.prog.start) : dur(m * 1000);
+    osd((sec < 0 ? '\u25C0\u25C0 \u2212' : '\u25B6\u25B6 +') + Math.abs(sec) + ' с   ' + pos + edge);
+  }
+  var held = { t0: 0, last: 0 };
+  function holdSeek(e, dir) {
+    var now = Date.now();
+    if (!e.repeat) { held.t0 = now; held.last = now; seekBy(dir * 10); return; }
+    if (now - held.last < 200) return;
+    held.last = now;
+    seekBy(dir * (now - held.t0 > 1500 ? 30 : 10));
+  }
+
+  /* ------------------------------------------------------------ передачи и каналы */
+  function programList() { return parseRows().slice().sort(function (a, b) { return a.start - b.start; }); }
+  function rowEl(id) { return document.getElementById('epg-row-' + id); }
+  function clickable(id) { var el = rowEl(id); return el && el.getAttribute('onclick') ? el : null; }
+  function currentProgramIndex(list) {
+    var i = -1, k;
+    if (barState && barState.prog) for (k = 0; k < list.length; k++) if (list[k].id === barState.prog.id) i = k;
+    if (i < 0 && cur.rowId) for (k = 0; k < list.length; k++) if (list[k].id === cur.rowId) i = k;
+    if (i < 0 && cur.mode === 'live') {
+      var now = Date.now();
+      for (k = 0; k < list.length; k++) if (list[k].start <= now && now < list[k].stop) i = k;
+    }
+    return i;
+  }
+  function channelButtons() {
+    return [].filter.call(document.querySelectorAll('#channels-list button[onclick*="showChannelInfoAndEpg("]'),
+      function (b) { return b.offsetParent !== null; });
+  }
+  function chanIdOf(b) { var m = /showChannelInfoAndEpg\((\d+)\)/.exec(b.getAttribute('onclick') || ''); return m ? m[1] : null; }
+  function playLive() {
+    var list = channelButtons(), id = String(window.curOpenedChannelId);
+    for (var i = 0; i < list.length; i++) if (chanIdOf(list[i]) === id) { list[i].click(); return true; }
+    return false;
+  }
+  function switchProgram(dir) {
+    var list = programList(), i = currentProgramIndex(list);
+    if (i < 0) return osd('Передача не определена');
+    if (cur.mode === 'live' && dir > 0) return osd('Идёт прямой эфир: вперёд нельзя');
+    var t = list[i + dir];
+    if (!t) return osd(dir < 0 ? 'Раньше передач нет' : 'Дальше передач нет');
+    var el = clickable(t.id);
+    if (!el) return osd(dir < 0 ? 'Эта передача уже не в архиве' : 'Передача ещё не началась');
+    if (dir > 0 && el.querySelector('.efirLabel')) { if (playLive()) osd('Прямой эфир'); return; }
+    var ri = rowInfo(t.id);
+    if (ri && ri.dayKey && typeof window.showEpgDayTab === 'function') window.showEpgDayTab(ri.dayKey);
+    preferRowId = t.id;
+    el.click();
+    centerRow(el);
+    osd((dir < 0 ? '\u23EE ' : '\u23ED ') + t.title + '\n' + clock(t.start) + ' - ' + clock(t.stop));
+  }
+  function switchChannel(dir) {
+    var list = channelButtons();
+    if (!list.length) return osd('Список каналов пуст');
+    var id = String(window.curOpenedChannelId), i = -1;
+    for (var k = 0; k < list.length; k++) if (chanIdOf(list[k]) === id) i = k;
+    var j = i < 0 ? (dir > 0 ? 0 : list.length - 1) : i + dir;
+    if (j < 0 || j >= list.length) return osd(dir < 0 ? 'Это первый канал в списке' : 'Это последний канал в списке');
+    list[j].click();
+    try { list[j].scrollIntoView({ block: 'nearest' }); } catch (e) {}
+    osd((list[j].innerText || '').trim().split('\n')[0] || 'Канал');
+  }
+
+  /* ------------------------------------------------------------ список передач по центру, категория, полный экран */
+  function centerRow(row) {
+    var box = document.getElementById('epg-days-data-tabs');
+    if (!box || !row || row.offsetParent === null) return;
+    var rb = row.getBoundingClientRect(), bb = box.getBoundingClientRect();
+    box.scrollTop += (rb.top - bb.top) - (bb.height / 2 - rb.height / 2);
+  }
+  var centerTimer = null;
+  function autoCenter() {
+    clearTimeout(centerTimer);
+    centerTimer = setTimeout(function () {
+      var row = preferRowId && rowEl(preferRowId);
+      if (!row) { var lab = document.querySelector('#epg-days-data-tabs .efirLabel'); row = lab && lab.closest('.epgRows'); }
+      if (row) centerRow(row);
+    }, 250);
+  }
+  function observeEpg() {
+    var box = document.getElementById('epg-days-data-tabs');
+    if (!box) return;
+    new MutationObserver(function () { rowsDirty = true; autoCenter(); }).observe(box, { childList: true });
+  }
+
+  var lastGroup = null;
+  function updateGroupHl() {
+    var box = document.getElementById('channels-groups-list');
+    if (!box) return;
+    var g = String(window.curChannelsGroupId);
+    if (g === lastGroup && box.querySelector('.wtw-cur-group')) return;
+    lastGroup = g;
+    [].forEach.call(box.querySelectorAll('button'), function (b) {
+      var m = /showGroupChannels\((\d+)\)/.exec(b.getAttribute('onclick') || '');
+      b.classList.toggle('wtw-cur-group', !!m && m[1] === g);
+    });
+  }
+
+  var theater = false;
+  window.__wtwTheater = function (on) {
+    theater = !!on;
+    document.documentElement.classList.toggle('wtw-fs', theater);
+    return theater;
+  };
+
+  function injectCss() {
+    var st = document.createElement('style');
+    st.textContent =
+      '#channels-groups-list button.wtw-cur-group{background-color:#dc2626!important;color:#fff!important}' +
+      '#channels-groups-list button.wtw-cur-group .subinfo{background-color:#f87171!important;color:#fff!important}' +
+      'html.wtw-fs,html.wtw-fs body{background:#000!important}' +
+      'html.wtw-fs #wpWorkLayer>div:first-child{display:none!important}' +
+      'html.wtw-fs .column-1,html.wtw-fs .column-2,html.wtw-fs .column-4{display:none!important}' +
+      'html.wtw-fs .column-3{width:100%!important;max-width:none!important;flex:1 1 100%!important}' +
+      'html.wtw-fs .column-3>div:first-child{padding:0!important}' +
+      'html.wtw-fs #video{width:100%!important;height:calc(100dvh - 3.4vmax)!important;object-fit:contain;background:#000}' +
+      'html.wtw-fs .playerInfoLayers,html.wtw-fs #fatalErroMessage{display:none!important}' +
+      'html.wtw-fs #progressBar{margin:.5vmax .6vmax 0 .6vmax;width:auto}' +
+      'html.wtw-fs #wtwProg{color:#bbb;margin:0 .6vmax}';
+    document.head.appendChild(st);
+  }
+
+  function injectHelpButton() {
+    var lo = document.getElementById('logOutButton');
+    var holder = lo && lo.parentElement;
+    if (!holder || document.getElementById('wtwHelpBtn')) return;
+    var d = document.createElement('div');
+    d.className = 'flex w-fit px-[1vmax] justify-center items-center';
+    d.style.cssText = 'display:flex;align-items:center;padding:0 1vmax';
+    d.innerHTML = '<div id="wtwHelpBtn" title="Справка (F1)" style="cursor:pointer;font:700 1.2vmax/1 sans-serif;border:2px solid #52525b;' +
+      'border-radius:50%;width:1.9vmax;height:1.9vmax;display:flex;align-items:center;justify-content:center;color:#52525b;margin-top:.3vmax">?</div>';
+    holder.parentNode.insertBefore(d, holder);
+    d.addEventListener('click', function () { emit('cmd', 'help'); });
+  }
+
+  function isTyping(e) {
+    var t = e.target;
+    return !!t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable);
+  }
+  function onKey(e) {
+    if (isTyping(e) || e.altKey || e.metaKey) return;
+    var k = e.key, c = e.ctrlKey, handled = true;
+    if (k === 'ArrowLeft' || k === 'ArrowRight') {
+      var dir = k === 'ArrowLeft' ? -1 : 1;
+      if (c) { if (!e.shiftKey && !e.repeat) switchProgram(dir); else if (e.shiftKey) handled = false; }
+      else if (!e.shiftKey) holdSeek(e, dir);
+      else handled = false;
+    } else if (k === 'ArrowUp' || k === 'ArrowDown') {
+      var up = k === 'ArrowUp';
+      if (c) { if (!e.shiftKey && !e.repeat) switchChannel(up ? -1 : 1); else if (e.shiftKey) handled = false; }
+      else if (!e.shiftKey) {
+        var now = Date.now();
+        if (!e.repeat || now - lastVolAt > 90) { lastVolAt = now; setVolume(up ? 0.05 : -0.05); }
+      } else handled = false;
+    } else if (k === 'Escape' && theater) {
+      emit('cmd', 'fs-off'); window.__wtwTheater(false);
+    } else handled = false;
+    if (handled) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); }
+  }
+  function overVideoArea(t) {
+    var v = videoEl();
+    return !!t && !!v && (t === v || v.contains(t) || (t.closest && t.closest('#progressBar,#wtwProg,#wtwOsd')));
+  }
+  function onWheel(e) {
+    if (!overVideoArea(e.target)) return;      // над списками колесо прокручивает списки
+    e.preventDefault(); e.stopPropagation();
+    setVolume(e.deltaY < 0 ? 0.05 : -0.05);
+  }
+  function initControls() {
+    injectCss();
+    injectHelpButton();
+    var v = videoEl();
+    if (v) {
+      v.setAttribute('controlslist', 'nofullscreen');          // свой полный экран (с шкалой и подсказками)
+      v.addEventListener('dblclick', function (e) { e.preventDefault(); emit('cmd', 'fs'); });
+      restoreVolume();
+    }
+    if (OPTS.hotkeys) {
+      window.addEventListener('keydown', onKey, true);
+      window.addEventListener('wheel', onWheel, { capture: true, passive: false });
+    }
+  }
+
   /* ------------------------------------------------------------ запуск */
   waitFor(adapterReady, 60000, function (ok) {
     if (!ok) { log('player API not found, extras inactive'); return; }
     hookPlayer();
+    initControls();
+    observeEpg();
     if (OPTS.resume) restore();
-    setInterval(updateBar, 500);
+    setInterval(function () { updateBar(); updateGroupHl(); injectHelpButton(); }, 500);
     log('extras active', JSON.stringify(OPTS));
   });
 })();
