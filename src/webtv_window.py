@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
 
@@ -108,6 +108,16 @@ def save_config(cfg):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=1)
     os.chmod(CONFIG_FILE, 0o600)
+
+
+# ---------------------------------------------------------------- размер окна и масштаб по мониторам
+def screen_signature():
+    """Подпись набора мониторов: при смене монитора сохранённый размер и масштаб не применяются."""
+    parts = []
+    for sc in QApplication.screens():
+        g = sc.geometry()
+        parts.append(f"{sc.name()}:{g.width()}x{g.height()}@{sc.devicePixelRatio():.2f}")
+    return "|".join(sorted(parts))
 
 
 # ---------------------------------------------------------------- диагностика
@@ -199,6 +209,7 @@ def build_extras_script(cfg, diag_mode):
     opts = {"resume": bool(cfg.get("resume", True)),
             "programBar": bool(cfg.get("program_bar", True)),
             "hotkeys": bool(cfg.get("hotkeys", True)),
+            "updown": cfg.get("updown", "programs") if cfg.get("updown", "programs") in ("programs", "channels", "volume") else "programs",
             "debug": bool(diag_mode)}
     script = QWebEngineScript()
     script.setName("wtw-extras")
@@ -423,14 +434,16 @@ class AccountsDialog(QDialog):
 
 
 HELP_HTML = """
-<h3 style="margin-top:0">Клавиши</h3>
+<h3 style="margin-top:0">Клавиши (и D-pad пульта)</h3>
 <table cellspacing="4">
 <tr><td><b>&larr; / &rarr;</b></td><td>перемотка &minus;10 / +10 секунд (удерживайте для непрерывной перемотки)</td></tr>
-<tr><td><b>&uarr; / &darr;</b></td><td>громкость выше / ниже</td></tr>
-<tr><td><b>Ctrl + &larr;</b></td><td>предыдущая передача канала (архив)</td></tr>
-<tr><td><b>Ctrl + &rarr;</b></td><td>следующая передача; после последней архивной включается прямой эфир; в эфире не работает</td></tr>
-<tr><td><b>Ctrl + &uarr; / &darr;</b></td><td>предыдущий / следующий канал в списке</td></tr>
+<tr><td><b>&uarr; / &darr;</b></td><td>перемещение по передачам этого канала, <b>Enter</b> включает выбранную, <b>Esc</b> отмена</td></tr>
+<tr><td><b>Ctrl + &uarr; / &darr;</b></td><td>громкость выше / ниже</td></tr>
+<tr><td><b>Ctrl + &larr; / &rarr;</b></td><td>сразу предыдущая / следующая передача (после последней архивной включается эфир; в эфире вперёд нельзя)</td></tr>
+<tr><td><b>PageUp / PageDown</b></td><td>предыдущий / следующий канал</td></tr>
+<tr><td><b>Backspace</b></td><td>окно «категории &ndash; каналы &ndash; передачи» (&larr; &rarr; столбцы, &uarr; &darr; выбор, Enter открыть, Backspace/Esc закрыть)</td></tr>
 <tr><td><b>F11</b> или двойной клик по видео</td><td>полный экран (<b>Esc</b> &mdash; выйти)</td></tr>
+<tr><td><b>Ctrl + +</b> / <b>Ctrl + &minus;</b> / <b>Ctrl + 0</b></td><td>масштаб интерфейса больше / меньше / 100% (также Ctrl + колесо)</td></tr>
 <tr><td><b>Ctrl + B</b></td><td>шкала передачи вкл/выкл</td></tr>
 <tr><td><b>Ctrl + Shift + A</b></td><td>учётные записи и адрес плеера</td></tr>
 <tr><td><b>F5</b> / <b>Ctrl + R</b></td><td>перезагрузить страницу</td></tr>
@@ -440,11 +453,15 @@ HELP_HTML = """
 <h3>Мышь</h3>
 <table cellspacing="4">
 <tr><td><b>Колесо над видео</b></td><td>громкость (над списками колесо прокручивает списки)</td></tr>
+<tr><td><b>Ctrl + колесо</b></td><td>масштаб интерфейса</td></tr>
 <tr><td><b>Клик по шкале под видео</b></td><td>перемотка в нужное место передачи</td></tr>
 <tr><td><b>Двойной клик по видео</b></td><td>полный экран</td></tr>
+<tr><td><b>&laquo;&#9737;&raquo;/&laquo;К текущей передаче&raquo;</b> над списком передач</td><td>прыжок списка на то, что смотрим</td></tr>
+<tr><td><b>Кнопка &#9776; в шапке</b></td><td>окно «категории &ndash; каналы &ndash; передачи»</td></tr>
 <tr><td><b>Кнопка &laquo;?&raquo; в шапке</b></td><td>эта справка</td></tr>
 </table>
-<p style="color:#666">Пульт с D-pad работает как стрелки. Перемотка и переключение передач действуют в пределах доступной части потока.</p>
+<p style="color:#666">В списке передач: ряд просматриваемой передачи светло-красный, ряд прямого эфира светло-зелёный.
+Если нужно, чтобы &uarr; / &darr; переключали каналы или громкость, задайте в config.json <code>"updown": "channels"</code> или <code>"volume"</code>.</p>
 """
 
 
@@ -463,7 +480,7 @@ class HelpDialog(QDialog):
         b = QPushButton("Закрыть")
         b.clicked.connect(self.close)
         lay.addWidget(b)
-        self.resize(560, 480)
+        self.resize(640, 560)
 
 
 # ---------------------------------------------------------------- окно
@@ -472,9 +489,7 @@ class Window(QMainWindow):
         super().__init__()
         self.args = args
         self.cfg = load_config()
-        env_url = normalize_url(os.environ.get("WEBTV_URL", ""))
-        if env_url:
-            self.cfg["url"] = env_url
+        self.env_url = normalize_url(os.environ.get("WEBTV_URL", ""))   # разовая подмена, в конфиг не пишется
         self.attempts = []          # времена отправок логина
         self.last_attempt = 0.0
         self.asking = False
@@ -487,7 +502,12 @@ class Window(QMainWindow):
         self.interceptor = Interceptor() if args.diag else None
 
         self.setWindowTitle(APP_TITLE)
-        self.resize(1280, 760)
+        self.zoom = 1.0
+        self.ui_timer = QTimer(self)
+        self.ui_timer.setSingleShot(True)
+        self.ui_timer.timeout.connect(self.save_ui_state)
+        self.ui_ready = False
+        self.apply_ui_state()
         self.view = QWebEngineView(self)
         self.setCentralWidget(self.view)
         self.statusBar().hide()
@@ -497,11 +517,15 @@ class Window(QMainWindow):
         QShortcut(QKeySequence("F5"), self, activated=self.view.reload)
         QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=self.manage_accounts)
         QShortcut(QKeySequence("Ctrl+Shift+L"), self, activated=self.manage_accounts)
+        for seq in ("Ctrl++", "Ctrl+="):
+            QShortcut(QKeySequence(seq), self, activated=lambda: self.change_zoom(0.1))
+        QShortcut(QKeySequence("Ctrl+-"), self, activated=lambda: self.change_zoom(-0.1))
+        QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.change_zoom(reset=True))
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_program_bar)
         QShortcut(QKeySequence("F1"), self, activated=self.show_help)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
 
-        if not self.cfg["url"] or not self.cfg["accounts"]:
+        if not self.start_url or not self.cfg["accounts"]:
             if not self.first_setup():
                 sys.exit(0)
 
@@ -509,11 +533,16 @@ class Window(QMainWindow):
         self.timer.timeout.connect(self.autologin_tick)
         self.timer.start(2500)
         self.load_active()
+        QTimer.singleShot(1500, lambda: setattr(self, "ui_ready", True))
+
+    @property
+    def start_url(self):
+        return self.env_url or self.cfg.get("url", "")
 
     # --- первая настройка
     def first_setup(self):
         d = CredDialog(
-            self, "Первая настройка", with_url=True, url=self.cfg["url"],
+            self, "Первая настройка", with_url=True, url=self.start_url,
             text="Введите адрес веб-плеера, логин и пароль.\n"
                  "Данные хранятся только на этом компьютере (файл с правами 600).")
         if d.exec() != QDialog.DialogCode.Accepted:
@@ -549,7 +578,7 @@ class Window(QMainWindow):
         if self.interceptor:
             profile.setUrlRequestInterceptor(self.interceptor)
 
-        page = Page(profile, self.view, self.args.diag, site_domain(self.cfg["url"]))
+        page = Page(profile, self.view, self.args.diag, site_domain(self.start_url))
         s = page.settings()
         s.setAttribute(QWebEngineSettings.WebAttribute.FullScreenSupportEnabled, True)
         s.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
@@ -562,13 +591,14 @@ class Window(QMainWindow):
         page.command.connect(self.on_page_command)
         self.profile, self.page = profile, page
         self.view.setPage(page)
+        self.view.setZoomFactor(self.zoom)
         self.program_title = ""
         self.update_window_title()
         self.attempts.clear()
         self.last_attempt = 0.0
         self.captcha_hint = False
         self.statusBar().hide()
-        self.view.load(QUrl(self.cfg["url"]))
+        self.view.load(QUrl(self.start_url))
 
         if old_page is not None:    # сначала страница, потом профиль
             old_page.deleteLater()
@@ -622,6 +652,71 @@ class Window(QMainWindow):
             self.page.runJavaScript(
                 f"window.__wtwTheater && window.__wtwTheater({'true' if on else 'false'})")
 
+    # --- масштаб интерфейса и память размера окна
+    def change_zoom(self, delta=0.0, reset=False):
+        z = 1.0 if reset else round(min(3.0, max(0.5, self.zoom + delta)), 2)
+        self.zoom = z
+        self.view.setZoomFactor(z)
+        self.schedule_ui_save()
+        if self.page is not None:
+            self.page.runJavaScript(
+                f"window.__wtwOsd && window.__wtwOsd('Масштаб {round(z * 100)}%')")
+
+    def apply_ui_state(self):
+        """Применить сохранённые размер/положение/масштаб, если набор мониторов тот же."""
+        st = self.cfg.get("ui", {}).get(screen_signature())
+        scr = QApplication.primaryScreen()
+        avail = scr.availableGeometry() if scr else None
+        w, h = 1280, 760
+        if avail:
+            w, h = min(w, avail.width()), min(h, avail.height())
+        if st:
+            try:
+                sw, sh = int(st["w"]), int(st["h"])
+                if avail and 300 <= sw <= avail.width() and 200 <= sh <= avail.height():
+                    w, h = sw, sh
+                self.zoom = min(3.0, max(0.5, float(st.get("zoom", 1.0))))
+            except (KeyError, TypeError, ValueError):
+                pass
+        self.resize(w, h)
+        if st and "x" in st and "y" in st:
+            try:
+                x, y = int(st["x"]), int(st["y"])
+                if any(sc.geometry().contains(x + 50, y + 50) for sc in QApplication.screens()):
+                    self.move(x, y)
+            except (TypeError, ValueError):
+                pass
+        if st and st.get("max"):
+            self.setWindowState(Qt.WindowState.WindowMaximized)
+
+    def schedule_ui_save(self):
+        if self.ui_ready:
+            self.ui_timer.start(800)
+
+    def save_ui_state(self):
+        if self.isFullScreen() or self.isMinimized():
+            return
+        g = self.normalGeometry() if self.isMaximized() else self.geometry()
+        ui = self.cfg.setdefault("ui", {})
+        ui[screen_signature()] = {"w": g.width(), "h": g.height(), "x": g.x(), "y": g.y(),
+                                  "max": self.isMaximized(), "zoom": self.zoom}
+        while len(ui) > 6:                      # не копим подписи старых мониторов бесконечно
+            ui.pop(next(iter(ui)))
+        save_config(self.cfg)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.schedule_ui_save()
+
+    def moveEvent(self, e):
+        super().moveEvent(e)
+        self.schedule_ui_save()
+
+    def closeEvent(self, e):
+        self.ui_timer.stop()
+        self.save_ui_state()
+        super().closeEvent(e)
+
     def update_window_title(self):
         acct = self.current_account()
         base = self.program_title or APP_TITLE
@@ -639,6 +734,13 @@ class Window(QMainWindow):
                 self.set_fullscreen(False)
         elif cmd == "help":
             self.show_help()
+        elif cmd == "zoom+":
+            self.change_zoom(0.1)
+        elif cmd == "zoom-":
+            self.change_zoom(-0.1)
+        elif cmd == "logout":
+            # пользователь вышел (после подтверждения): дать выбрать учётную запись
+            QTimer.singleShot(300, self.manage_accounts)
 
     def show_help(self):
         if self.help_dialog is None:

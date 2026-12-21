@@ -8,14 +8,14 @@
  *  3. Управление: стрелки (±10 с, громкость), Ctrl+стрелки (передачи, каналы), колесо над видео (громкость),
  *     двойной клик по видео (полный экран), подсветка текущей категории, текущая передача по центру списка,
  *     кнопка справки, название передачи для заголовка окна.
- * Параметры приходят из window.__WTW_OPTS: {resume, programBar, hotkeys, debug}.
+ * Параметры приходят из window.__WTW_OPTS: {resume, programBar, hotkeys, updown, debug}.
  */
 (function () {
   'use strict';
   if (window.__wtwExtras) return;
   window.__wtwExtras = true;
 
-  var OPTS = Object.assign({ resume: true, programBar: true, hotkeys: true, debug: false }, window.__WTW_OPTS || {});
+  var OPTS = Object.assign({ resume: true, programBar: true, hotkeys: true, updown: 'programs', debug: false }, window.__WTW_OPTS || {});
   var MARK = '\u0001WTW\u0001';
   function emit(kind, payload) { console.log(MARK + kind + '\u0001' + (payload || '')); }
   var LS_KEY = 'wtw_last';
@@ -129,63 +129,84 @@
     }
     return null;
   }
+  /* строки программы именно этого канала (после смены канала в DOM могут быть старые) */
+  function rowsOfChannel(channelId) {
+    var rows = document.querySelectorAll('#epg-days-data-tabs .epgRows'), n = String(channelId).length + 2 + 8, out = [];
+    for (var i = 0; i < rows.length; i++) {
+      var id = rows[i].id.replace('epg-row-', '');
+      if (id.indexOf('id' + channelId) === 0 && id.length === n) out.push(rows[i]);
+    }
+    return out;
+  }
+  /* открыть (группа -> канал -> строка архива) теми же кликами, что делает человек */
+  function navigate(st, ctl, done) {
+    var stopped = function () { return ctl && ctl.aborted && ctl.aborted(); };
+    if (String(window.curChannelsGroupId) !== String(st.groupId)) {
+      try { window.showGroupChannels(st.groupId); } catch (e) {}
+    }
+    var sel = '#channels-list button[onclick*="showChannelInfoAndEpg(' + st.channelId + ');"]';
+    waitFor(function () { return String(window.curChannelsGroupId) === String(st.groupId) && document.querySelector(sel); },
+      30000, function (ok2) {
+        if (!ok2 || stopped()) return done(ok2 ? 'aborted' : 'channel-not-found');
+        document.querySelector(sel).click();                 // онлайн канала (и загрузка программы передач)
+        if (st.mode !== 'archive') return done('live');
+        waitFor(function () { return rowsOfChannel(st.channelId).length; }, 20000, function (ok3) {
+          if (!ok3 || stopped()) return done(ok3 ? 'aborted' : 'epg-not-loaded');
+          var id = findRow(st);
+          if (!id) return done('program-not-found');
+          var ri = rowInfo(id);
+          if (st.isNow && ri.isNow) return done('on-air');
+          if (ri.dayKey && typeof window.showEpgDayTab === 'function') window.showEpgDayTab(ri.dayKey);
+          preferRowId = id;
+          ri.row.click();
+          setTimeout(function () { centerRow(ri.row); }, 100);
+          done('archive ' + id);
+        });
+      });
+  }
   function restore() {
     var st = getSaved();
     if (!st || !st.channelId) return;
     restoring = true; abortRestore = false;
-    var finish = function (why) { restoring = false; log('restore:', why); };
+    var finish = function (why) {
+      if (why === 'program-not-found') { restoring = false; saveLive(); why += ', live'; }
+      restoring = false; log('restore:', why);
+    };
     var $ = window.jQuery;
-
     waitFor(function () {
       return window.apiToken && $('#wpWorkLayer').is(':visible') &&
              $('#channels-groups-list button').length > 0 && !$('#channels-groups-list .skeleton').length;
     }, 60000, function (ok) {
       if (!ok || abortRestore) return finish(ok ? 'aborted' : 'not-ready');
-      if (String(window.curChannelsGroupId) !== String(st.groupId)) {
-        try { window.showGroupChannels(st.groupId); } catch (e) {}
-      }
-      var sel = '#channels-list button[onclick*="showChannelInfoAndEpg(' + st.channelId + ');"]';
-      waitFor(function () { return String(window.curChannelsGroupId) === String(st.groupId) && document.querySelector(sel); },
-        30000, function (ok2) {
-          if (!ok2 || abortRestore) return finish(ok2 ? 'aborted' : 'channel-not-found');
-          document.querySelector(sel).click();                 // онлайн канала (и загрузка программы передач)
-          if (st.mode !== 'archive') return finish('live');
-          waitFor(function () { return document.querySelector('#epg-days-data-tabs .epgRows'); }, 20000, function (ok3) {
-            if (!ok3 || abortRestore) return finish(ok3 ? 'aborted' : 'epg-not-loaded');
-            var id = findRow(st);
-            if (!id) { restoring = false; saveLive(); return finish('program-not-found, live'); }
-            var ri = rowInfo(id);
-            if (st.isNow && ri.isNow) return finish('program still on air, live');
-            if (ri.dayKey && typeof window.showEpgDayTab === 'function') window.showEpgDayTab(ri.dayKey);
-            preferRowId = id;
-            ri.row.click();
-            setTimeout(function () { centerRow(ri.row); }, 100);
-            finish('archive ' + id);
-          });
-        });
+      navigate(st, { aborted: function () { return abortRestore; } }, finish);
     });
   }
 
   /* ------------------------------------------------------------ шкала передачи */
   function tzHours() { var t = parseFloat(window.timeZone); return isNaN(t) ? 3 : t; }
   var rowsCache = null, rowsDirty = true;
+  /* день 'dd-mm' и время 'HH:MM' (в часовом поясе плеера) -> epoch, мс */
+  function epochOf(dayKey, a, b) {
+    var tz = tzHours(), shiftedNow = Date.now() + tz * 3600e3;
+    var dd = +dayKey.slice(0, 2), mm = +dayKey.slice(3, 5);
+    var as = a.split(':'), bs = b.split(':'), y0 = new Date(shiftedNow).getUTCFullYear(), best = null;
+    [y0 - 1, y0, y0 + 1].forEach(function (y) {
+      var d = Date.UTC(y, mm - 1, dd, 12, 0);
+      if (best === null || Math.abs(d - shiftedNow) < Math.abs(best.d - shiftedNow)) best = { y: y, d: d };
+    });
+    var start = Date.UTC(best.y, mm - 1, dd, +as[0], +as[1]) - tz * 3600e3;
+    var stop = Date.UTC(best.y, mm - 1, dd, +bs[0], +bs[1]) - tz * 3600e3;
+    if (stop <= start) stop += 864e5;
+    return { start: start, stop: stop };
+  }
   function parseRows() {
     if (!rowsDirty && rowsCache) return rowsCache;
-    var tz = tzHours(), shiftedNow = Date.now() + tz * 3600e3, out = [];
-    var nodes = document.querySelectorAll('#epg-days-data-tabs .epgRows');
+    var out = [], nodes = document.querySelectorAll('#epg-days-data-tabs .epgRows');
     for (var i = 0; i < nodes.length; i++) {
       var id = nodes[i].id.replace('epg-row-', ''), ri = rowInfo(id);
       if (!ri || !ri.dayKey || !ri.prStart || !ri.prStop) continue;
-      var dd = +ri.dayKey.slice(0, 2), mm = +ri.dayKey.slice(3, 5);
-      var a = ri.prStart.split(':'), b = ri.prStop.split(':'), y0 = new Date(shiftedNow).getUTCFullYear(), best = null;
-      [y0 - 1, y0, y0 + 1].forEach(function (y) {
-        var d = Date.UTC(y, mm - 1, dd, 12, 0);
-        if (best === null || Math.abs(d - shiftedNow) < Math.abs(best.d - shiftedNow)) best = { y: y, d: d };
-      });
-      var start = Date.UTC(best.y, mm - 1, dd, +a[0], +a[1]) - tz * 3600e3;
-      var stop = Date.UTC(best.y, mm - 1, dd, +b[0], +b[1]) - tz * 3600e3;
-      if (stop <= start) stop += 864e5;
-      out.push({ id: id, start: start, stop: stop, title: ri.title });
+      var e = epochOf(ri.dayKey, ri.prStart, ri.prStop);
+      out.push({ id: id, start: e.start, stop: e.stop, title: ri.title });
     }
     rowsCache = out; rowsDirty = false;
     return out;
@@ -324,6 +345,7 @@
     }
   }
 
+  window.__wtwOsd = function (t) { osd(t); };
   window.__wtwToggleBar = function () {
     var off = localStorage.getItem(LS_BAR) === '1';
     localStorage.setItem(LS_BAR, off ? '0' : '1');
@@ -453,14 +475,27 @@
     var rb = row.getBoundingClientRect(), bb = box.getBoundingClientRect();
     box.scrollTop += (rb.top - bb.top) - (bb.height / 2 - rb.height / 2);
   }
+  /* строка передачи, которую человек смотрит сейчас (архив) или идёт в эфире (онлайн) */
+  function nowRowEl() { var lab = document.querySelector('#epg-days-data-tabs .efirLabel'); return lab && lab.closest('.epgRows'); }
+  function watchedRowEl() {
+    var id = (barState && barState.prog && barState.prog.id) || (cur.mode === 'archive' && cur.rowId) || preferRowId;
+    var el = id && rowEl(id);
+    if (el) return el;
+    return cur.mode === 'live' || !cur.mode ? nowRowEl() : null;
+  }
+  function revealAndCenter(row) {
+    if (!row) return false;
+    if (row.offsetParent === null) {                       // строка в скрытой вкладке дня
+      var ri = rowInfo(row.id.replace('epg-row-', ''));
+      if (ri && ri.dayKey && typeof window.showEpgDayTab === 'function') window.showEpgDayTab(ri.dayKey);
+    }
+    centerRow(row);
+    return true;
+  }
   var centerTimer = null;
   function autoCenter() {
     clearTimeout(centerTimer);
-    centerTimer = setTimeout(function () {
-      var row = preferRowId && rowEl(preferRowId);
-      if (!row) { var lab = document.querySelector('#epg-days-data-tabs .efirLabel'); row = lab && lab.closest('.epgRows'); }
-      if (row) centerRow(row);
-    }, 250);
+    centerTimer = setTimeout(function () { revealAndCenter(watchedRowEl() || nowRowEl()); }, 250);
   }
   function observeEpg() {
     var box = document.getElementById('epg-days-data-tabs');
@@ -493,6 +528,10 @@
     st.textContent =
       '#channels-groups-list button.wtw-cur-group{background-color:#dc2626!important;color:#fff!important}' +
       '#channels-groups-list button.wtw-cur-group .subinfo{background-color:#f87171!important;color:#fff!important}' +
+      '#epg-days-data-tabs .epgRows.wtw-watch{background-color:#fde4e4!important}' +
+      '#epg-days-data-tabs .epgRows.wtw-live{background-color:#d9f4e0!important}' +
+      '#epg-days-data-tabs .epgRows.wtw-live.wtw-watch{box-shadow:inset 0 0 0 2px #ef4444}' +
+      '#epg-days-data-tabs .epgRows.wtw-cursor{outline:3px solid #2563eb!important;outline-offset:-3px}' +
       'html.wtw-fs,html.wtw-fs body{background:#000!important}' +
       'html.wtw-fs #wpWorkLayer>div:first-child{display:none!important}' +
       'html.wtw-fs .column-1,html.wtw-fs .column-2,html.wtw-fs .column-4{display:none!important}' +
@@ -509,13 +548,348 @@
     var lo = document.getElementById('logOutButton');
     var holder = lo && lo.parentElement;
     if (!holder || document.getElementById('wtwHelpBtn')) return;
-    var d = document.createElement('div');
-    d.className = 'flex w-fit px-[1vmax] justify-center items-center';
-    d.style.cssText = 'display:flex;align-items:center;padding:0 1vmax';
-    d.innerHTML = '<div id="wtwHelpBtn" title="Справка (F1)" style="cursor:pointer;font:700 1.2vmax/1 sans-serif;border:2px solid #52525b;' +
-      'border-radius:50%;width:1.9vmax;height:1.9vmax;display:flex;align-items:center;justify-content:center;color:#52525b;margin-top:.3vmax">?</div>';
-    holder.parentNode.insertBefore(d, holder);
-    d.addEventListener('click', function () { emit('cmd', 'help'); });
+    function mk(id, title, text, cmdFn) {
+      var d = document.createElement('div');
+      d.style.cssText = 'display:flex;align-items:center;padding:0 .6vmax';
+      d.innerHTML = '<div id="' + id + '" title="' + title + '" style="cursor:pointer;font:700 1.2vmax/1 sans-serif;border:2px solid #52525b;' +
+        'border-radius:' + (id === 'wtwHelpBtn' ? '50%' : '.4vmax') + ';width:1.9vmax;height:1.9vmax;display:flex;align-items:center;justify-content:center;color:#52525b;margin-top:.3vmax">' + text + '</div>';
+      holder.parentNode.insertBefore(d, holder);
+      d.addEventListener('click', cmdFn);
+    }
+    mk('wtwPickBtn', 'Каналы и передачи (Backspace)', '\u2630', function () { openPicker(); });
+    mk('wtwHelpBtn', 'Справка (F1)', '?', function () { emit('cmd', 'help'); });
+  }
+
+  function esc(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
+
+  /* ------------------------------------------------------------ подсветка строк, кнопка «к текущей» */
+  var rsLast = '';
+  function updateRowStates() {
+    var w = watchedRowEl(), n = nowRowEl(), rows = document.querySelectorAll('#epg-days-data-tabs .epgRows');
+    var key = (w ? w.id : '') + '|' + (n ? n.id : '') + '|' + rows.length;
+    if (key === rsLast) return;
+    rsLast = key;
+    [].forEach.call(rows, function (r) { r.classList.toggle('wtw-live', r === n); r.classList.toggle('wtw-watch', r === w); });
+  }
+  function injectJump() {
+    if (document.getElementById('wtwJump')) return;
+    var list = document.getElementById('epg-days-list');
+    if (!list || !list.parentNode) return;
+    var b = document.createElement('button');
+    b.id = 'wtwJump'; b.type = 'button'; b.title = 'Прыжок на то, что смотрим';
+    b.textContent = '\u25CE К текущей передаче';
+    b.style.cssText = 'font-size:.8vmax;border:1px solid #d4d4d8;border-radius:.3vmax;background:#fff;padding:.2vmax .6vmax;' +
+      'margin:0 0 .3vmax 0;cursor:pointer;align-self:flex-start;color:#27272a';
+    b.addEventListener('click', function () { if (!revealAndCenter(watchedRowEl() || nowRowEl())) osd('Передача не определена'); });
+    list.parentNode.insertBefore(b, list);
+  }
+
+  /* ------------------------------------------------------------ окно подтверждения */
+  var dlg = null;
+  function closeDlg() { if (dlg) { dlg.el.remove(); dlg = null; } }
+  function confirmBox(text, okText, onOk) {
+    if (dlg) return;
+    var el = document.createElement('div');
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483200;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center';
+    var bs = 'font:inherit;padding:.5vmax 1.4vmax;border-radius:.4vmax;border:2px solid #a1a1aa;background:#f4f4f5;cursor:pointer;color:#111';
+    el.innerHTML = '<div style="background:#fff;color:#111;padding:1.6vmax 2vmax;border-radius:.8vmax;min-width:26vmax;font:1.2vmax/1.4 sans-serif;box-shadow:0 1vmax 3vmax rgba(0,0,0,.4)">' +
+      '<div style="margin-bottom:1.2vmax">' + esc(text) + '</div><div style="display:flex;gap:1vmax;justify-content:flex-end">' +
+      '<button data-r="0" style="' + bs + '">Отмена</button><button data-r="1" style="' + bs + '">' + esc(okText) + '</button></div></div>';
+    document.body.appendChild(el);
+    dlg = { el: el, idx: 0, btns: el.querySelectorAll('button'), ok: onOk };
+    function mark() { [].forEach.call(dlg.btns, function (b, i) { b.style.borderColor = i === dlg.idx ? '#2563eb' : '#a1a1aa'; b.style.background = i === dlg.idx ? '#dbeafe' : '#f4f4f5'; }); }
+    mark(); dlg.mark = mark;
+    el.addEventListener('click', function (e) {
+      var b = e.target.closest && e.target.closest('button');
+      if (b) { var ok = b.getAttribute('data-r') === '1', f = dlg.ok; closeDlg(); if (ok) f(); }
+      else if (e.target === el) closeDlg();
+    });
+  }
+  function dlgKey(e) {
+    var k = e.key;
+    e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+    if (k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Tab') { dlg.idx = dlg.idx ? 0 : 1; dlg.mark(); }
+    else if (k === 'Enter') { var ok = dlg.idx === 1, f = dlg.ok; closeDlg(); if (ok) f(); }
+    else if (k === 'Escape' || k === 'Backspace') closeDlg();
+  }
+  function wrapLogout() {
+    if (window.__wtwLogoutWrapped || typeof window.logOut !== 'function') return;
+    window.__wtwLogoutWrapped = true;
+    var orig = window.logOut;
+    window.logOut = function () {
+      confirmBox('Выйти из учётной записи?', 'Выйти', function () {
+        try { orig.apply(window, []); } catch (e) { log('logOut error', String(e)); }
+        emit('cmd', 'logout');
+      });
+    };
+  }
+
+  /* ------------------------------------------------------------ окно «категории - каналы - передачи» */
+  var picker = null, chCache = {}, epgCache = {}, pickTimer = null;
+  function apiPost(data, cb) {
+    try {
+      window.jQuery.ajax({
+        url: window.apiUrl, method: 'POST',
+        data: Object.assign({ apiToken: window.apiToken, timeZone: window.timeZone }, data),
+        success: function (r) { cb(r && r.status == 1 ? r : null); }, error: function () { cb(null); }
+      });
+    } catch (e) { cb(null); }
+  }
+  function groupsFromDom() {
+    return [].map.call(document.querySelectorAll('#channels-groups-list button'), function (b) {
+      var m = /showGroupChannels\((\d+)\)/.exec(b.getAttribute('onclick') || '');
+      var name = (b.innerText || '').trim().split('\n')[0];
+      return m ? { id: m[1], name: name || ('#' + m[1]) } : null;
+    }).filter(Boolean);
+  }
+  function loadChannels(g, cb) {
+    if (chCache[g]) return cb(chCache[g]);
+    function conv(map) {
+      return Object.keys(map || {}).map(function (k) {
+        var c = map[k];
+        return { id: String(c.channelId), name: c.channelName || '', title: (c.telecast && c.telecast.title) || '' };
+      });
+    }
+    var cached = null;
+    try { cached = lastLoadedChannelsList['id.' + g]; } catch (e) {}
+    if (cached && Object.keys(cached).length) { chCache[g] = conv(cached); return cb(chCache[g]); }
+    apiPost({ query: 'getUserChannels', groupId: g, telecast: 1 }, function (r) {
+      var m = null;
+      try { m = r.data.channelsList['id.' + g].channelsList; } catch (e) {}
+      chCache[g] = conv(m); cb(chCache[g]);
+    });
+  }
+  function loadPrograms(cid, cb) {
+    if (epgCache[cid]) return cb(epgCache[cid]);
+    apiPost({ query: 'getChannelEpg', channelId: cid, days: 3 }, function (r) {
+      var out = [];
+      try {
+        Object.keys(r.data.epg).forEach(function (day) {
+          var list = r.data.epg[day];
+          Object.keys(list).forEach(function (k) {
+            var p = list[k], dk = day.replace('.', '-'), e = epochOf(dk, p.prStart, p.prStop);
+            out.push({ rowId: 'id' + cid + day.replace('.', '') + p.prStart.replace(':', ''), dayKey: dk, day: day,
+                       prStart: p.prStart, prStop: p.prStop, title: p.prTitle, status: p.timeStatus,
+                       link: !!(p.httpTelecastLink || p.httpsTelecastLink), start: e.start, stop: e.stop });
+          });
+        });
+      } catch (e) {}
+      epgCache[cid] = out; cb(out);
+    });
+  }
+  function closePicker() {
+    if (!picker) return;
+    clearTimeout(pickTimer); picker.el.remove(); picker = null;
+  }
+  function pickerFlash(msg) {
+    if (!picker) return;
+    picker.msg = msg; renderPicker();
+    setTimeout(function () { if (picker) { picker.msg = ''; renderPicker(); } }, 1800);
+  }
+  function pickerLoadChannels(cb) {
+    var P = picker, g = P.groups[P.sel[0]], token = ++P.seqC;
+    if (!g) { P.chans = []; P.progs = []; renderPicker(); return; }
+    P.loadingC = true; renderPicker();
+    loadChannels(g.id, function (list) {
+      if (picker !== P || token !== P.seqC) return;
+      P.loadingC = false; P.chans = list;
+      if (g.id === String(window.curChannelsGroupId)) {
+        P.sel[1] = 0;
+        list.forEach(function (c, i) { if (c.id === String(window.curOpenedChannelId)) P.sel[1] = i; });
+      } else P.sel[1] = Math.min(P.sel[1], Math.max(0, list.length - 1));
+      renderPicker();
+      pickerLoadPrograms(true);
+      if (cb) cb();
+    });
+  }
+  function pickerLoadPrograms(focusWatched) {
+    var P = picker, c = P.chans[P.sel[1]], token = ++P.seqP;
+    if (!c) { P.progs = []; renderPicker(); return; }
+    P.loadingP = true; renderPicker();
+    loadPrograms(c.id, function (list) {
+      if (picker !== P || token !== P.seqP) return;
+      P.loadingP = false; P.progs = list; P.sel[2] = 0;
+      var wid = null, w = watchedRowEl();
+      if (w && c.id === String(window.curOpenedChannelId)) wid = w.id.replace('epg-row-', '');
+      var idx = -1;
+      list.forEach(function (p, i) { if (wid && p.rowId === wid) idx = i; });
+      if (idx < 0) list.forEach(function (p, i) { if (p.status === 'now') idx = i; });
+      P.sel[2] = Math.max(0, idx);
+      renderPicker();
+    });
+  }
+  function renderPicker() {
+    var P = picker;
+    if (!P) return;
+    var curG = String(window.curChannelsGroupId), curC = String(window.curOpenedChannelId);
+    var wr = watchedRowEl(), wid = wr ? wr.id.replace('epg-row-', '') : null;
+    var chan = P.chans[P.sel[1]];
+    function column(ci, title, body) {
+      return '<div style="flex:' + (ci === 1 ? '1.3' : ci === 2 ? '1.5' : '1') + ';min-width:0;display:flex;flex-direction:column;border-right:1px solid #3f3f46">' +
+        '<div style="padding:.5vmax .8vmax;font-weight:700;color:' + (P.col === ci ? '#93c5fd' : '#a1a1aa') + ';border-bottom:1px solid #3f3f46">' + title + '</div>' +
+        '<div class="wtwCol" data-col="' + ci + '" style="flex:1;overflow-y:auto;padding:.3vmax">' + body + '</div></div>';
+    }
+    function item(ci, i, html, extra) {
+      var cur = P.sel[ci] === i, act = cur && P.col === ci;
+      return '<div class="pi" data-c="' + ci + '" data-i="' + i + '"' + (cur ? ' data-cur="1"' : '') +
+        ' style="padding:.35vmax .6vmax;border-radius:.3vmax;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' +
+        (act ? 'background:#2563eb;color:#fff;' : cur ? 'background:#3f3f46;color:#fff;' : 'color:#e4e4e7;') + (extra || '') + '">' + html + '</div>';
+    }
+    var b0 = P.groups.map(function (g, i) { return item(0, i, (g.id === curG ? '\u25B6 ' : '') + esc(g.name)); }).join('');
+    var b1 = P.loadingC ? '<div style="padding:.6vmax;color:#a1a1aa">Загрузка\u2026</div>' :
+      (P.chans.map(function (c, i) {
+        return item(1, i, (c.id === curC && P.groups[P.sel[0]] && P.groups[P.sel[0]].id === curG ? '\u25B6 ' : '') + esc(c.name) +
+          (c.title ? '<div style="font-size:.8em;opacity:.7;overflow:hidden;text-overflow:ellipsis">' + esc(c.title) + '</div>' : ''));
+      }).join('') || '<div style="padding:.6vmax;color:#a1a1aa">Нет каналов</div>');
+    var prevDay = null;
+    var b2 = P.loadingP ? '<div style="padding:.6vmax;color:#a1a1aa">Загрузка\u2026</div>' :
+      (P.progs.map(function (p, i) {
+        var h = '';
+        if (p.day !== prevDay) { prevDay = p.day; h = '<div style="padding:.4vmax .6vmax .1vmax;color:#a1a1aa;font-size:.85em">' + esc(p.day) + '</div>'; }
+        var mark = p.status === 'now' ? '<span style="color:#4ade80">\u25CF</span> ' : (p.rowId === wid && chan && chan.id === curC ? '<span style="color:#f87171">\u25B6</span> ' : '');
+        var dim = p.status === 'future' || (p.status === 'past' && !p.link) ? 'opacity:.45;' : '';
+        return h + item(2, i, mark + esc(p.prStart) + '&nbsp; ' + esc(p.title), dim);
+      }).join('') || '<div style="padding:.6vmax;color:#a1a1aa">Нет передач</div>');
+    P.body.innerHTML =
+      '<div style="display:flex;flex:1;min-height:0">' + column(0, 'Категории', b0) + column(1, 'Каналы', b1) + column(2, 'Передачи', b2) + '</div>' +
+      '<div style="padding:.5vmax .8vmax;color:#a1a1aa;border-top:1px solid #3f3f46;display:flex;gap:1vmax">' +
+      '<span style="flex:1">\u2190 \u2192 столбцы &middot; \u2191 \u2193 выбор &middot; Enter открыть &middot; Backspace / Esc закрыть</span>' +
+      '<span style="color:#fbbf24">' + esc(P.msg || '') + '</span></div>';
+    [].forEach.call(P.body.querySelectorAll('.wtwCol'), function (c) {
+      var cur = c.querySelector('[data-cur]');
+      if (cur) cur.scrollIntoView({ block: 'center' });
+    });
+  }
+  function openPicker() {
+    if (picker || dlg) return;
+    cancelNav();
+    chCache = {}; epgCache = {};
+    var el = document.createElement('div');
+    el.id = 'wtwPicker';
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483100;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+    var body = document.createElement('div');
+    body.style.cssText = 'width:86vw;height:76vh;background:#18181b;color:#e4e4e7;border-radius:.8vmax;display:flex;flex-direction:column;' +
+      'font:1.15vmax/1.3 sans-serif;box-shadow:0 1vmax 4vmax rgba(0,0,0,.6);overflow:hidden';
+    el.appendChild(body);
+    document.body.appendChild(el);
+    picker = { el: el, body: body, col: 1, sel: [0, 0, 0], groups: groupsFromDom(), chans: [], progs: [], seqC: 0, seqP: 0, msg: '' };
+    el.addEventListener('click', pickerClick);
+    el.addEventListener('dblclick', pickerDbl);
+    var g0 = String(window.curChannelsGroupId);
+    picker.groups.forEach(function (g, i) { if (g.id === g0) picker.sel[0] = i; });
+    renderPicker();
+    pickerLoadChannels();
+  }
+  function pickerOpenSelected(forceLive) {
+    var P = picker, g = P.groups[P.sel[0]], c = P.chans[P.sel[1]], p = P.progs[P.sel[2]];
+    if (!g || !c) return;
+    if (P.col === 2 && !forceLive && p) {
+      if (p.status === 'future') return pickerFlash('Эта передача ещё не началась');
+      if (p.status === 'past' && !p.link) return pickerFlash('Эта передача уже не в архиве');
+      if (p.status === 'past') {
+        closePicker();
+        return navigate({ mode: 'archive', groupId: g.id, channelId: c.id, rowId: p.rowId, dayKey: p.dayKey,
+                          prStart: p.prStart, title: p.title, isNow: false }, null, function (why) { log('picker:', why); });
+      }
+    }
+    closePicker();
+    navigate({ mode: 'live', groupId: g.id, channelId: c.id }, null, function (why) { log('picker:', why); });
+  }
+  function pickerEnter() {
+    var P = picker;
+    if (P.col === 0) { if (P.chans.length) { P.col = 1; renderPicker(); } return; }
+    pickerOpenSelected(P.col === 1);
+  }
+  function pickerSchedule(fn) { clearTimeout(pickTimer); pickTimer = setTimeout(fn, 160); }
+  function pickerKey(e) {
+    var P = picker, k = e.key, col = P.col, len = [P.groups.length, P.chans.length, P.progs.length];
+    if (k === 'Backspace' || k === 'Escape') { if (!e.repeat) closePicker(); return; }
+    if (k === 'ArrowLeft') { if (col > 0) { P.col--; renderPicker(); } return; }
+    if (k === 'ArrowRight') { if (col < 2 && len[col + 1] > 0) { P.col++; renderPicker(); } return; }
+    if (k === 'ArrowUp' || k === 'ArrowDown' || k === 'PageUp' || k === 'PageDown' || k === 'Home' || k === 'End') {
+      var d = k === 'ArrowUp' ? -1 : k === 'ArrowDown' ? 1 : k === 'PageUp' ? -8 : k === 'PageDown' ? 8 : 0;
+      var i = k === 'Home' ? 0 : k === 'End' ? len[col] - 1 : P.sel[col] + d;
+      i = Math.max(0, Math.min(len[col] - 1, i));
+      if (i !== P.sel[col]) {
+        P.sel[col] = i;
+        if (col === 0) { P.sel[1] = 0; P.sel[2] = 0; P.chans = []; P.progs = []; pickerSchedule(pickerLoadChannels); }
+        else if (col === 1) { P.sel[2] = 0; P.progs = []; pickerSchedule(function () { pickerLoadPrograms(false); }); }
+        renderPicker();
+      }
+      return;
+    }
+    if (k === 'Enter') { if (!e.repeat) pickerEnter(); }
+  }
+  function pickerClick(e) {
+    var P = picker;
+    if (e.target === P.el) return closePicker();
+    var it = e.target.closest && e.target.closest('.pi');
+    if (!it) return;
+    var c = +it.getAttribute('data-c'), i = +it.getAttribute('data-i');
+    P.sel[c] = i;
+    if (c === 0) { P.col = 1; P.sel[1] = 0; P.sel[2] = 0; P.chans = []; P.progs = []; renderPicker(); pickerLoadChannels(); }
+    else if (c === 1) { P.col = 2; P.sel[2] = 0; P.progs = []; renderPicker(); pickerLoadPrograms(false); }
+    else { P.col = 2; renderPicker(); pickerOpenSelected(false); }
+  }
+  function pickerDbl(e) {
+    var it = e.target.closest && e.target.closest('.pi');
+    if (it && it.getAttribute('data-c') === '1') pickerOpenSelected(true);
+  }
+
+  /* ------------------------------------------------------------ перемещение по передачам канала (вверх/вниз + Enter) */
+  var nav = null;
+  function cancelNav(recenter) {
+    if (!nav) return;
+    clearTimeout(nav.timer);
+    if (nav.el) nav.el.remove();
+    [].forEach.call(document.querySelectorAll('.wtw-cursor'), function (r) { r.classList.remove('wtw-cursor'); });
+    nav = null;
+    if (recenter) revealAndCenter(watchedRowEl() || nowRowEl());
+  }
+  function renderNav() {
+    var N = nav, from = Math.max(0, Math.min(N.list.length - 7, N.i - 3)), html = '';
+    var wr = watchedRowEl(), wid = wr ? wr.id.replace('epg-row-', '') : null, nowEl = nowRowEl(), nid = nowEl ? nowEl.id.replace('epg-row-', '') : null;
+    for (var k = from; k < Math.min(N.list.length, from + 7); k++) {
+      var p = N.list[k], el = rowEl(p.id), ok = !!(el && el.getAttribute('onclick'));
+      var mark = p.id === nid ? '<span style="color:#4ade80">\u25CF</span> ' : (p.id === wid ? '<span style="color:#f87171">\u25B6</span> ' : '');
+      html += '<div style="padding:.3vmax .7vmax;border-radius:.3vmax;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' +
+        (k === N.i ? 'background:#2563eb;color:#fff;' : 'color:#e4e4e7;') + (ok ? '' : 'opacity:.45;') + '">' + mark + clock(p.start) + '&nbsp; ' + esc(p.title) + '</div>';
+    }
+    html += '<div style="padding:.4vmax .7vmax 0;color:#a1a1aa;font-size:.8em">Enter \u2014 включить &middot; Esc \u2014 отмена</div>';
+    N.el.innerHTML = html;
+    [].forEach.call(document.querySelectorAll('.wtw-cursor'), function (r) { r.classList.remove('wtw-cursor'); });
+    var row = rowEl(N.list[N.i].id);
+    if (row) { row.classList.add('wtw-cursor'); revealAndCenter(row); }
+  }
+  function navMove(dir) {
+    if (!nav) {
+      var list = programList();
+      if (!list.length) return osd('Передачи не загружены');
+      var i = currentProgramIndex(list);
+      if (i < 0) i = list.length - 1;
+      var el = document.createElement('div');
+      el.id = 'wtwNav';
+      el.style.cssText = 'position:fixed;z-index:2147483000;right:2vmax;top:20vh;width:34vmax;max-width:46vw;background:rgba(0,0,0,.78);color:#fff;' +
+        'padding:.6vmax;border-radius:.6vmax;font:1.15vmax/1.3 sans-serif;pointer-events:none';
+      document.body.appendChild(el);
+      nav = { list: list, i: i, el: el, timer: null };
+    }
+    nav.i = Math.max(0, Math.min(nav.list.length - 1, nav.i + dir));
+    clearTimeout(nav.timer);
+    nav.timer = setTimeout(function () { cancelNav(true); }, 8000);
+    renderNav();
+  }
+  function commitNav() {
+    var N = nav, p = N.list[N.i], el = clickable(p.id);
+    cancelNav(false);
+    if (!el) return osd(p.start > Date.now() ? 'Передача ещё не началась' : 'Эта передача уже не в архиве');
+    if (el.querySelector('.efirLabel')) { if (playLive()) osd('Прямой эфир'); return; }
+    var ri = rowInfo(p.id);
+    if (ri && ri.dayKey && typeof window.showEpgDayTab === 'function') window.showEpgDayTab(ri.dayKey);
+    preferRowId = p.id;
+    el.click();
+    centerRow(el);
+    osd(p.title + '\n' + clock(p.start) + ' - ' + clock(p.stop));
   }
 
   function isTyping(e) {
@@ -523,8 +897,16 @@
     return !!t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable);
   }
   function onKey(e) {
+    if (dlg) return dlgKey(e);
     if (isTyping(e) || e.altKey || e.metaKey) return;
-    var k = e.key, c = e.ctrlKey, handled = true;
+    var k = e.key, c = e.ctrlKey, handled = true, mode = OPTS.updown;
+    if (picker) {
+      if (c) return;
+      pickerKey(e);
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      return;
+    }
+    if (nav && k !== 'ArrowUp' && k !== 'ArrowDown' && k !== 'Enter' && k !== 'Escape' && !e.ctrlKey && !e.shiftKey) cancelNav(true);
     if (k === 'ArrowLeft' || k === 'ArrowRight') {
       var dir = k === 'ArrowLeft' ? -1 : 1;
       if (c) { if (!e.shiftKey && !e.repeat) switchProgram(dir); else if (e.shiftKey) handled = false; }
@@ -532,11 +914,23 @@
       else handled = false;
     } else if (k === 'ArrowUp' || k === 'ArrowDown') {
       var up = k === 'ArrowUp';
-      if (c) { if (!e.shiftKey && !e.repeat) switchChannel(up ? -1 : 1); else if (e.shiftKey) handled = false; }
-      else if (!e.shiftKey) {
-        var now = Date.now();
-        if (!e.repeat || now - lastVolAt > 90) { lastVolAt = now; setVolume(up ? 0.05 : -0.05); }
-      } else handled = false;
+      if (e.shiftKey) handled = false;
+      else {
+        var asVolume = (c && mode !== 'volume') || (!c && mode === 'volume');
+        if (asVolume) {
+          var now = Date.now();
+          if (!e.repeat || now - lastVolAt > 90) { lastVolAt = now; setVolume(up ? 0.05 : -0.05); }
+        } else if (mode === 'programs' && !c) { if (!e.repeat || nav) navMove(up ? -1 : 1); }
+        else if (!e.repeat) switchChannel(up ? -1 : 1);
+      }
+    } else if (k === 'PageUp' || k === 'PageDown') {
+      if (!e.repeat) switchChannel(k === 'PageUp' ? -1 : 1);
+    } else if (k === 'Enter' && nav) {
+      commitNav();
+    } else if (k === 'Backspace') {
+      if (!e.repeat) openPicker();
+    } else if (k === 'Escape' && nav) {
+      cancelNav(true);
     } else if (k === 'Escape' && theater) {
       emit('cmd', 'fs-off'); window.__wtwTheater(false);
     } else handled = false;
@@ -547,6 +941,8 @@
     return !!t && !!v && (t === v || v.contains(t) || (t.closest && t.closest('#progressBar,#wtwProg,#wtwOsd')));
   }
   function onWheel(e) {
+    if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); emit('cmd', e.deltaY < 0 ? 'zoom+' : 'zoom-'); return; }
+    if (picker || dlg) return;
     if (!overVideoArea(e.target)) return;      // над списками колесо прокручивает списки
     e.preventDefault(); e.stopPropagation();
     setVolume(e.deltaY < 0 ? 0.05 : -0.05);
@@ -573,7 +969,7 @@
     initControls();
     observeEpg();
     if (OPTS.resume) restore();
-    setInterval(function () { updateBar(); updateGroupHl(); injectHelpButton(); }, 500);
+    setInterval(function () { updateBar(); updateGroupHl(); injectHelpButton(); injectJump(); wrapLogout(); updateRowStates(); }, 500);
     log('extras active', JSON.stringify(OPTS));
   });
 })();
