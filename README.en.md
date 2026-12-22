@@ -13,8 +13,8 @@ Features: a three-column channel/programme picker (Backspace), UI zoom (Ctrl +/-
 Install from a release:
 
 ```
-wget https://github.com/Nidaya-cla/webtv-window/releases/download/v0.6.0/webtv-window_0.6.0_all.deb
-sudo apt install ./webtv-window_0.6.0_all.deb
+wget https://github.com/Nidaya-cla/webtv-window/releases/download/v0.7.0/webtv-window_0.7.0_all.deb
+sudo apt install ./webtv-window_0.7.0_all.deb
 ```
 
 Build from source: `git clone https://github.com/Nidaya-cla/webtv-window.git && cd webtv-window && ./build-deb.sh`, then `sudo apt install ./dist/webtv-window_*_all.deb`. Remove: `sudo apt remove webtv-window`. Documentation is in Russian, see [README.md](README.md) and `docs/`.

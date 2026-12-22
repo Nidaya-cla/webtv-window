@@ -407,6 +407,12 @@
     var pos = barState ? dur(barState.W - barState.prog.start) + ' / ' + dur(barState.prog.stop - barState.prog.start) : dur(m * 1000);
     osd((sec < 0 ? '\u25C0\u25C0 \u2212' : '\u25B6\u25B6 +') + Math.abs(sec) + ' с   ' + pos + edge);
   }
+  function togglePause() {
+    var v = videoEl();
+    if (!v) return;
+    if (v.paused) { var pr = v.play(); if (pr && pr.catch) pr.catch(function () {}); osd('\u25B6 Воспроизведение'); }
+    else { v.pause(); osd('\u23F8 Пауза'); }
+  }
   var held = { t0: 0, last: 0 };
   function holdSeek(e, dir) {
     var now = Date.now();
@@ -557,18 +563,20 @@
       d.addEventListener('click', cmdFn);
     }
     mk('wtwPickBtn', 'Каналы и передачи (Backspace)', '\u2630', function () { openPicker(); });
+    mk('wtwNavCfgBtn', 'Настройки меню передач (F2)', '\u2699', function () { openSettings(); });
     mk('wtwHelpBtn', 'Справка (F1)', '?', function () { emit('cmd', 'help'); });
   }
 
   function esc(t) { return String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }
 
   /* ------------------------------------------------------------ подсветка строк, кнопка «к текущей» */
-  var rsLast = '';
+  var rsLast = '', rsFirst = null;
   function updateRowStates() {
     var w = watchedRowEl(), n = nowRowEl(), rows = document.querySelectorAll('#epg-days-data-tabs .epgRows');
     var key = (w ? w.id : '') + '|' + (n ? n.id : '') + '|' + rows.length;
-    if (key === rsLast) return;
-    rsLast = key;
+    // список мог быть перерисован с теми же id: сравниваем и сами узлы
+    if (key === rsLast && rows[0] === rsFirst && (!w || w.classList.contains('wtw-watch'))) return;
+    rsLast = key; rsFirst = rows[0] || null;
     [].forEach.call(rows, function (r) { r.classList.toggle('wtw-live', r === n); r.classList.toggle('wtw-watch', r === w); });
   }
   function injectJump() {
@@ -836,6 +844,60 @@
     if (it && it.getAttribute('data-c') === '1') pickerOpenSelected(true);
   }
 
+  /* ------------------------------------------------------------ настройки наэкранного меню */
+  var sp = null;
+  function closeSettings() { if (sp) { sp.remove(); sp = null; } }
+  function openSettings() {
+    if (sp || picker || dlg) return;
+    cancelNav();
+    var el = document.createElement('div');
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483150;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center';
+    var lab = 'display:flex;align-items:center;gap:1vmax;margin:.5vmax 0';
+    var span = 'width:14vmax;flex:none';
+    el.innerHTML =
+      '<div style="background:#fff;color:#111;border-radius:.8vmax;padding:1.4vmax 1.8vmax;width:46vmax;max-width:92vw;font:1.1vmax/1.35 sans-serif;box-shadow:0 1vmax 3vmax rgba(0,0,0,.45)">' +
+      '<div style="font-weight:700;margin-bottom:.6vmax">Настройки меню передач</div>' +
+      '<label style="' + lab + '"><span style="' + span + '">Непрозрачность фона</span><input data-k="opacity" type="range" min="20" max="100" step="5" style="flex:1"><b data-v="opacity" style="width:4vmax"></b></label>' +
+      '<label style="' + lab + '"><span style="' + span + '">Цвет фона</span><input data-k="bg" type="color"></label>' +
+      '<label style="' + lab + '"><span style="' + span + '">Цвет шрифта</span><input data-k="fg" type="color"></label>' +
+      '<label style="' + lab + '"><span style="' + span + '">Размер шрифта</span><input data-k="font" type="range" min="60" max="250" step="5" style="flex:1"><b data-v="font" style="width:4vmax"></b></label>' +
+      '<label style="' + lab + '"><span style="' + span + '">Высота (строк)</span><input data-k="rows" type="range" min="3" max="21" step="1" style="flex:1"><b data-v="rows" style="width:4vmax"></b></label>' +
+      '<div style="margin:.8vmax 0 .3vmax;color:#52525b">Предпросмотр</div>' +
+      '<div data-prev style="position:relative;padding:.6em;border-radius:.6em;width:34vmax;max-width:100%;overflow:hidden;background-image:repeating-conic-gradient(#ccc 0 25%,#fff 0 50%);background-size:1.4vmax 1.4vmax"><div data-box style="padding:.6em;border-radius:.6em"></div></div>' +
+      '<div style="display:flex;gap:1vmax;justify-content:flex-end;margin-top:1vmax">' +
+      '<button data-act="reset" style="font:inherit;padding:.5vmax 1.2vmax;border-radius:.4vmax;border:2px solid #a1a1aa;background:#f4f4f5;cursor:pointer">Вернуть умолчания</button>' +
+      '<button data-act="close" style="font:inherit;padding:.5vmax 1.2vmax;border-radius:.4vmax;border:2px solid #2563eb;background:#dbeafe;cursor:pointer">Закрыть</button></div></div>';
+    document.body.appendChild(el);
+    sp = el;
+    function paint() {
+      var c = navCfg();
+      [].forEach.call(el.querySelectorAll('input[data-k]'), function (i) { if (i !== document.activeElement || i.type === 'color') i.value = c[i.getAttribute('data-k')]; });
+      el.querySelector('[data-v="opacity"]').textContent = c.opacity + '%';
+      el.querySelector('[data-v="font"]').textContent = c.font + '%';
+      el.querySelector('[data-v="rows"]').textContent = c.rows;
+      var box = el.querySelector('[data-box]'), sample = [
+        { html: '<span style="color:#4ade80">\u25CF</span> 19:30&nbsp; Новости' }, { html: '19:55&nbsp; Погода' },
+        { html: '20:00&nbsp; Фильм' }, { html: '21:45&nbsp; Концерт', dim: true }];
+      box.style.cssText = 'padding:.6em;border-radius:.6em;' + navBoxCss(c);
+      box.innerHTML = navRowsHtml(sample.slice(0, Math.min(c.rows, sample.length)), 1, c);
+    }
+    function save(k, v) { var c = navCfg(); c[k] = v; try { localStorage.setItem('wtw_navcfg', JSON.stringify(c)); } catch (e) {} paint(); }
+    el.addEventListener('input', function (e) {
+      var k = e.target.getAttribute && e.target.getAttribute('data-k');
+      if (k) save(k, e.target.type === 'color' ? e.target.value : +e.target.value);
+    });
+    el.addEventListener('click', function (e) {
+      var act = e.target.getAttribute && e.target.getAttribute('data-act');
+      if (act === 'reset') { try { localStorage.removeItem('wtw_navcfg'); } catch (x) {} paint(); }
+      else if (act === 'close' || e.target === el) closeSettings();
+    });
+    el.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' || e.key === 'F2') { e.preventDefault(); e.stopPropagation(); closeSettings(); }
+    });
+    paint();
+    var first = el.querySelector('input'); if (first) first.focus();
+  }
+
   /* ------------------------------------------------------------ перемещение по передачам канала (вверх/вниз + Enter) */
   var nav = null;
   function cancelNav(recenter) {
@@ -846,17 +908,45 @@
     nav = null;
     if (recenter) revealAndCenter(watchedRowEl() || nowRowEl());
   }
+  /* ---- вид наэкранного меню передач (настраивается, хранится в localStorage) */
+  var NAV_DEF = { opacity: 90, bg: '#000000', fg: '#ffffff', font: 100, rows: 9 };
+  function navCfg() {
+    var c = null;
+    try { c = JSON.parse(localStorage.getItem('wtw_navcfg') || 'null'); } catch (e) {}
+    var o = Object.assign({}, NAV_DEF, c || {});
+    o.opacity = Math.max(20, Math.min(100, +o.opacity || NAV_DEF.opacity));
+    o.font = Math.max(60, Math.min(250, +o.font || NAV_DEF.font));
+    o.rows = Math.max(3, Math.min(21, Math.round(+o.rows || NAV_DEF.rows)));
+    return o;
+  }
+  function hexRgba(h, a) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(h || '') || [null, '000000'], n = parseInt(m[1], 16);
+    return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')';
+  }
+  function navBoxCss(c) {
+    return 'background:' + hexRgba(c.bg, c.opacity / 100) + ';color:' + c.fg + ';font:' + (1.27 * c.font / 100).toFixed(3) + 'vmax/1.3 sans-serif;';
+  }
+  function navRowsHtml(items, cursor, c) {
+    var html = '';
+    items.forEach(function (it, k) {
+      html += '<div style="padding:.3em .6em;border-radius:.3em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' +
+        (k === cursor ? 'background:#2563eb;color:#fff;' : '') + (it.dim ? 'opacity:.45;' : '') + '">' + it.html + '</div>';
+    });
+    return html + '<div style="padding:.4em .6em 0;opacity:.65;font-size:.8em">Enter \u2014 включить &middot; Esc \u2014 отмена &middot; F2 \u2014 настройки меню</div>';
+  }
   function renderNav() {
-    var N = nav, from = Math.max(0, Math.min(N.list.length - 7, N.i - 3)), html = '';
+    var N = nav, c = navCfg(), rows = Math.min(c.rows, N.list.length);
+    var from = Math.max(0, Math.min(N.list.length - rows, N.i - Math.floor(rows / 2)));
     var wr = watchedRowEl(), wid = wr ? wr.id.replace('epg-row-', '') : null, nowEl = nowRowEl(), nid = nowEl ? nowEl.id.replace('epg-row-', '') : null;
-    for (var k = from; k < Math.min(N.list.length, from + 7); k++) {
+    var items = [];
+    for (var k = from; k < from + rows; k++) {
       var p = N.list[k], el = rowEl(p.id), ok = !!(el && el.getAttribute('onclick'));
       var mark = p.id === nid ? '<span style="color:#4ade80">\u25CF</span> ' : (p.id === wid ? '<span style="color:#f87171">\u25B6</span> ' : '');
-      html += '<div style="padding:.3vmax .7vmax;border-radius:.3vmax;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;' +
-        (k === N.i ? 'background:#2563eb;color:#fff;' : 'color:#e4e4e7;') + (ok ? '' : 'opacity:.45;') + '">' + mark + clock(p.start) + '&nbsp; ' + esc(p.title) + '</div>';
+      items.push({ html: mark + clock(p.start) + '&nbsp; ' + esc(p.title), dim: !ok });
     }
-    html += '<div style="padding:.4vmax .7vmax 0;color:#a1a1aa;font-size:.8em">Enter \u2014 включить &middot; Esc \u2014 отмена</div>';
-    N.el.innerHTML = html;
+    N.el.style.cssText = 'position:fixed;z-index:2147483000;right:2vmax;top:12vh;width:36vmax;max-width:50vw;padding:.6em;' +
+      'border-radius:.6em;pointer-events:none;' + navBoxCss(c);
+    N.el.innerHTML = navRowsHtml(items, N.i - from, c);
     [].forEach.call(document.querySelectorAll('.wtw-cursor'), function (r) { r.classList.remove('wtw-cursor'); });
     var row = rowEl(N.list[N.i].id);
     if (row) { row.classList.add('wtw-cursor'); revealAndCenter(row); }
@@ -869,8 +959,6 @@
       if (i < 0) i = list.length - 1;
       var el = document.createElement('div');
       el.id = 'wtwNav';
-      el.style.cssText = 'position:fixed;z-index:2147483000;right:2vmax;top:20vh;width:34vmax;max-width:46vw;background:rgba(0,0,0,.78);color:#fff;' +
-        'padding:.6vmax;border-radius:.6vmax;font:1.15vmax/1.3 sans-serif;pointer-events:none';
       document.body.appendChild(el);
       nav = { list: list, i: i, el: el, timer: null };
     }
@@ -898,6 +986,7 @@
   }
   function onKey(e) {
     if (dlg) return dlgKey(e);
+    if (sp) return;
     if (isTyping(e) || e.altKey || e.metaKey) return;
     var k = e.key, c = e.ctrlKey, handled = true, mode = OPTS.updown;
     if (picker) {
@@ -927,6 +1016,14 @@
       if (!e.repeat) switchChannel(k === 'PageUp' ? -1 : 1);
     } else if (k === 'Enter' && nav) {
       commitNav();
+    } else if (k === 'Enter' && theater && !c) {
+      if (!e.repeat) togglePause();                                  // OK на пульте в полноэкранном режиме
+    } else if ((k === ' ' || k === 'Spacebar') && !c) {
+      if (!e.repeat) togglePause();
+    } else if ((k === 'Home' || k === 'BrowserHome' || k === 'GoHome') && !c) {
+      if (!e.repeat) emit('cmd', 'fs');                              // «Домой» на пульте: полный экран / обычный
+    } else if (k === 'F2') {
+      openSettings();
     } else if (k === 'Backspace') {
       if (!e.repeat) openPicker();
     } else if (k === 'Escape' && nav) {
@@ -942,7 +1039,7 @@
   }
   function onWheel(e) {
     if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); emit('cmd', e.deltaY < 0 ? 'zoom+' : 'zoom-'); return; }
-    if (picker || dlg) return;
+    if (picker || dlg || sp) return;
     if (!overVideoArea(e.target)) return;      // над списками колесо прокручивает списки
     e.preventDefault(); e.stopPropagation();
     setVolume(e.deltaY < 0 ? 0.05 : -0.05);
@@ -954,6 +1051,11 @@
     if (v) {
       v.setAttribute('controlslist', 'nofullscreen');          // свой полный экран (с шкалой и подсказками)
       v.addEventListener('dblclick', function (e) { e.preventDefault(); emit('cmd', 'fs'); });
+      v.addEventListener('ended', function () {                       // конец архивной передачи -> следующая
+        if (cur.mode !== 'archive') return;
+        log('ended, next program');
+        switchProgram(1);
+      });
       restoreVolume();
     }
     if (OPTS.hotkeys) {

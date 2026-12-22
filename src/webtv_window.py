@@ -19,7 +19,8 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
+GITHUB_URL = "https://github.com/Nidaya-cla/webtv-window"
 APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
 
@@ -36,7 +37,7 @@ if hasattr(os, "geteuid") and os.geteuid() == 0:
     _flags += " --no-sandbox"  # запуск под root (старый Kali), иначе Chromium не стартует
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
-from PyQt6.QtCore import QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage,
@@ -434,6 +435,8 @@ class AccountsDialog(QDialog):
 
 
 HELP_HTML = """
+<p style="margin-top:0"><b>Alla ya v bar</b> &middot; версия <b>@VERSION@</b><br>
+<a href="@GITHUB@">@GITHUB@</a></p>
 <h3 style="margin-top:0">Клавиши (и D-pad пульта)</h3>
 <table cellspacing="4">
 <tr><td><b>&larr; / &rarr;</b></td><td>перемотка &minus;10 / +10 секунд (удерживайте для непрерывной перемотки)</td></tr>
@@ -442,7 +445,10 @@ HELP_HTML = """
 <tr><td><b>Ctrl + &larr; / &rarr;</b></td><td>сразу предыдущая / следующая передача (после последней архивной включается эфир; в эфире вперёд нельзя)</td></tr>
 <tr><td><b>PageUp / PageDown</b></td><td>предыдущий / следующий канал</td></tr>
 <tr><td><b>Backspace</b></td><td>окно «категории &ndash; каналы &ndash; передачи» (&larr; &rarr; столбцы, &uarr; &darr; выбор, Enter открыть, Backspace/Esc закрыть)</td></tr>
-<tr><td><b>F11</b> или двойной клик по видео</td><td>полный экран (<b>Esc</b> &mdash; выйти)</td></tr>
+<tr><td><b>Пробел</b></td><td>пауза / продолжить</td></tr>
+<tr><td><b>Enter</b> (OK на пульте)</td><td>в полноэкранном режиме пауза / продолжить (когда открыт список передач или окно выбора, подтверждает выбор)</td></tr>
+<tr><td><b>F11</b>, <b>Home</b> (&laquo;Домой&raquo; на пульте) или двойной клик по видео</td><td>полный экран и обратно (<b>Esc</b> тоже выходит)</td></tr>
+<tr><td><b>F2</b> или кнопка &#9881; в шапке</td><td>настройки меню передач (прозрачность, цвета, размер шрифта, высота; есть &laquo;Вернуть умолчания&raquo;)</td></tr>
 <tr><td><b>Ctrl + +</b> / <b>Ctrl + &minus;</b> / <b>Ctrl + 0</b></td><td>масштаб интерфейса больше / меньше / 100% (также Ctrl + колесо)</td></tr>
 <tr><td><b>Ctrl + B</b></td><td>шкала передачи вкл/выкл</td></tr>
 <tr><td><b>Ctrl + Shift + A</b></td><td>учётные записи и адрес плеера</td></tr>
@@ -459,6 +465,7 @@ HELP_HTML = """
 <tr><td><b>&laquo;&#9737;&raquo;/&laquo;К текущей передаче&raquo;</b> над списком передач</td><td>прыжок списка на то, что смотрим</td></tr>
 <tr><td><b>Кнопка &#9776; в шапке</b></td><td>окно «категории &ndash; каналы &ndash; передачи»</td></tr>
 <tr><td><b>Кнопка &laquo;?&raquo; в шапке</b></td><td>эта справка</td></tr>
+<tr><td><b>Кнопка &#9881; в шапке</b></td><td>настройки меню передач</td></tr>
 </table>
 <p style="color:#666">В списке передач: ряд просматриваемой передачи светло-красный, ряд прямого эфира светло-зелёный.
 Если нужно, чтобы &uarr; / &darr; переключали каналы или громкость, задайте в config.json <code>"updown": "channels"</code> или <code>"volume"</code>.</p>
@@ -475,7 +482,8 @@ class HelpDialog(QDialog):
         lay = QVBoxLayout(self)
         view = QTextBrowser()
         view.setOpenLinks(False)
-        view.setHtml(HELP_HTML)
+        view.anchorClicked.connect(lambda url: QDesktopServices.openUrl(url))
+        view.setHtml(HELP_HTML.replace("@VERSION@", __version__).replace("@GITHUB@", GITHUB_URL))
         lay.addWidget(view)
         b = QPushButton("Закрыть")
         b.clicked.connect(self.close)
@@ -532,6 +540,9 @@ class Window(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.autologin_tick)
         self.timer.start(2500)
+        self.focus_timer = QTimer(self)
+        self.focus_timer.timeout.connect(self.ensure_focus)
+        self.focus_timer.start(1000)
         self.load_active()
         QTimer.singleShot(1500, lambda: setattr(self, "ui_ready", True))
 
@@ -642,6 +653,27 @@ class Window(QMainWindow):
     def toggle_fullscreen(self):
         self.set_fullscreen(not self.isFullScreen())
 
+    def focus_view(self):
+        """Вернуть клавиатурный фокус странице (после смены режима окна он иногда теряется)."""
+        if self.view is None:
+            return
+        self.view.setFocus(Qt.FocusReason.OtherFocusReason)
+        if self.page is not None:
+            self.page.runJavaScript("window.focus()")
+
+    def ensure_focus(self):
+        """Раз в секунду: если окно активно, а фокус не у страницы, вернуть его странице."""
+        if self.view is None or self.asking or not self.isActiveWindow():
+            return
+        fw = QApplication.focusWidget()
+        if fw is None or not (fw is self.view or self.view.isAncestorOf(fw)):
+            self.focus_view()
+
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.Type.WindowStateChange, QEvent.Type.ActivationChange):
+            QTimer.singleShot(250, self.ensure_focus)
+
     def set_fullscreen(self, on):
         """Полный экран окна + режим «только видео» на странице (чтобы были видны шкала и подсказки)."""
         if on:
@@ -651,6 +683,8 @@ class Window(QMainWindow):
         if self.page is not None:
             self.page.runJavaScript(
                 f"window.__wtwTheater && window.__wtwTheater({'true' if on else 'false'})")
+        for ms in (150, 600, 1500):     # окно меняет состояние не мгновенно
+            QTimer.singleShot(ms, self.focus_view)
 
     # --- масштаб интерфейса и память размера окна
     def change_zoom(self, delta=0.0, reset=False):
