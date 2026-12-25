@@ -761,7 +761,7 @@
     P.body.innerHTML =
       '<div style="display:flex;flex:1;min-height:0">' + column(0, 'Категории', b0) + column(1, 'Каналы', b1) + column(2, 'Передачи', b2) + '</div>' +
       '<div style="padding:.5vmax .8vmax;color:#a1a1aa;border-top:1px solid #3f3f46;display:flex;gap:1vmax">' +
-      '<span style="flex:1">\u2190 \u2192 столбцы &middot; \u2191 \u2193 выбор &middot; Enter открыть &middot; Backspace / Esc закрыть</span>' +
+      '<span style="flex:1">\u2190 \u2192 столбцы &middot; \u2191 \u2193 выбор &middot; Enter открыть &middot; Backspace / Esc / «Назад» закрыть</span>' +
       '<span style="color:#fbbf24">' + esc(P.msg || '') + '</span></div>';
     [].forEach.call(P.body.querySelectorAll('.wtwCol'), function (c) {
       var cur = c.querySelector('[data-cur]');
@@ -774,9 +774,9 @@
     chCache = {}; epgCache = {};
     var el = document.createElement('div');
     el.id = 'wtwPicker';
-    el.style.cssText = 'position:fixed;inset:0;z-index:2147483100;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center';
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483100;background:rgba(0,0,0,.3);display:flex;align-items:center;justify-content:center';
     var body = document.createElement('div');
-    body.style.cssText = 'width:86vw;height:76vh;background:#18181b;color:#e4e4e7;border-radius:.8vmax;display:flex;flex-direction:column;' +
+    body.style.cssText = 'width:86vw;height:76vh;background:' + hexRgba('#18181b', navCfg().opacity / 100) + ';color:#e4e4e7;border-radius:.8vmax;display:flex;flex-direction:column;' +
       'font:1.15vmax/1.3 sans-serif;box-shadow:0 1vmax 4vmax rgba(0,0,0,.6);overflow:hidden';
     el.appendChild(body);
     document.body.appendChild(el);
@@ -853,11 +853,11 @@
     var el = document.createElement('div');
     el.style.cssText = 'position:fixed;inset:0;z-index:2147483150;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center';
     var lab = 'display:flex;align-items:center;gap:1vmax;margin:.5vmax 0';
-    var span = 'width:14vmax;flex:none';
+    var span = 'width:19vmax;flex:none';
     el.innerHTML =
       '<div style="background:#fff;color:#111;border-radius:.8vmax;padding:1.4vmax 1.8vmax;width:46vmax;max-width:92vw;font:1.1vmax/1.35 sans-serif;box-shadow:0 1vmax 3vmax rgba(0,0,0,.45)">' +
       '<div style="font-weight:700;margin-bottom:.6vmax">Настройки меню передач</div>' +
-      '<label style="' + lab + '"><span style="' + span + '">Непрозрачность фона</span><input data-k="opacity" type="range" min="20" max="100" step="5" style="flex:1"><b data-v="opacity" style="width:4vmax"></b></label>' +
+      '<label style="' + lab + '"><span style="' + span + '">Непрозрачность фона (меню передач и окно выбора)</span><input data-k="opacity" type="range" min="20" max="100" step="5" style="flex:1"><b data-v="opacity" style="width:4vmax"></b></label>' +
       '<label style="' + lab + '"><span style="' + span + '">Цвет фона</span><input data-k="bg" type="color"></label>' +
       '<label style="' + lab + '"><span style="' + span + '">Цвет шрифта</span><input data-k="fg" type="color"></label>' +
       '<label style="' + lab + '"><span style="' + span + '">Размер шрифта</span><input data-k="font" type="range" min="60" max="250" step="5" style="flex:1"><b data-v="font" style="width:4vmax"></b></label>' +
@@ -1033,6 +1033,16 @@
     } else handled = false;
     if (handled) { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); }
   }
+  /* «Назад» на пульте работает как правая кнопка мыши: закрываем то, что открыто; в полном экране выходим из него */
+  function onBack(e) {
+    e.preventDefault(); e.stopPropagation();
+    if (dlg) return closeDlg();
+    if (sp) return closeSettings();
+    if (picker) return closePicker();
+    if (nav) return cancelNav(true);
+    if (theater) { emit('cmd', 'fs-off'); window.__wtwTheater(false); }
+  }
+
   function overVideoArea(t) {
     var v = videoEl();
     return !!t && !!v && (t === v || v.contains(t) || (t.closest && t.closest('#progressBar,#wtwProg,#wtwOsd')));
@@ -1060,9 +1070,22 @@
     }
     if (OPTS.hotkeys) {
       window.addEventListener('keydown', onKey, true);
+      document.addEventListener('contextmenu', onBack, true);
       window.addEventListener('wheel', onWheel, { capture: true, passive: false });
     }
   }
+
+  /* ------------------------------------------------------------ фокус страницы */
+  var focusState = true;
+  function reportFocus() {
+    var f = document.hasFocus();
+    if (f !== focusState) { focusState = f; emit('focus', f ? '1' : '0'); }
+  }
+  /* приложение пересылает сюда клавиши, пока Chromium «оглох» (страница без фокуса) */
+  window.__wtwKey = function (o) {
+    onKey({ key: o.key, ctrlKey: !!o.ctrl, shiftKey: !!o.shift, altKey: false, metaKey: false, repeat: !!o.repeat,
+            target: document.body, preventDefault: function () {}, stopPropagation: function () {}, stopImmediatePropagation: function () {} });
+  };
 
   /* ------------------------------------------------------------ запуск */
   waitFor(adapterReady, 60000, function (ok) {
@@ -1072,6 +1095,9 @@
     observeEpg();
     if (OPTS.resume) restore();
     setInterval(function () { updateBar(); updateGroupHl(); injectHelpButton(); injectJump(); wrapLogout(); updateRowStates(); }, 500);
+    window.addEventListener('focus', reportFocus);
+    window.addEventListener('blur', reportFocus);
+    setInterval(reportFocus, 300);
     log('extras active', JSON.stringify(OPTS));
   });
 })();

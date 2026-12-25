@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 GITHUB_URL = "https://github.com/Nidaya-cla/webtv-window"
 APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
@@ -37,7 +37,7 @@ if hasattr(os, "geteuid") and os.geteuid() == 0:
     _flags += " --no-sandbox"  # запуск под root (старый Kali), иначе Chromium не стартует
 os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = _flags.strip()
 
-from PyQt6.QtCore import QEvent, QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QTimer, QUrl, Qt, pyqtSignal
 from PyQt6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
 from PyQt6.QtWebEngineCore import (
     QWebEnginePage,
@@ -163,7 +163,8 @@ WTW_MARK = "\u0001WTW\u0001"
 
 class Page(QWebEnginePage):
     programTitle = pyqtSignal(str)   # название текущей передачи (из вставки в страницу)
-    command = pyqtSignal(str)        # fs, fs-off, help
+    command = pyqtSignal(str)        # fs, fs-off, help, zoom+, zoom-, logout
+    focusState = pyqtSignal(bool)    # есть ли у страницы фокус ввода (по document.hasFocus())
 
     def __init__(self, profile, parent, diag_mode, domain):
         super().__init__(profile, parent)
@@ -191,6 +192,8 @@ class Page(QWebEnginePage):
                 self.programTitle.emit(payload)
             elif kind == "cmd":
                 self.command.emit(payload)
+            elif kind == "focus":
+                self.focusState.emit(payload == "1")
             return
         if self.diag_mode:
             diag(f"JS-CONSOLE {message[:300]}")
@@ -434,6 +437,43 @@ class AccountsDialog(QDialog):
             self.win.load_active()
 
 
+BRIDGE_KEYS = {
+    Qt.Key.Key_Left.value: "ArrowLeft", Qt.Key.Key_Right.value: "ArrowRight",
+    Qt.Key.Key_Up.value: "ArrowUp", Qt.Key.Key_Down.value: "ArrowDown",
+    Qt.Key.Key_Home.value: "Home", Qt.Key.Key_End.value: "End",
+    Qt.Key.Key_PageUp.value: "PageUp", Qt.Key.Key_PageDown.value: "PageDown",
+    Qt.Key.Key_Return.value: "Enter", Qt.Key.Key_Enter.value: "Enter", Qt.Key.Key_Space.value: " ",
+    Qt.Key.Key_Backspace.value: "Backspace", Qt.Key.Key_Escape.value: "Escape", Qt.Key.Key_F2.value: "F2",
+}
+
+
+class KeyBridge(QObject):
+    """Если Chromium потерял фокус ввода (после смены режима окна), клавиши управления пересылаются странице
+    напрямую через JS, иначе они пропадают до клика мышью."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+
+    def eventFilter(self, obj, ev):
+        if ev.type() != QEvent.Type.KeyPress:
+            return False
+        w = self.win
+        if w.page_focused or w.asking or w.page is None:
+            return False
+        aw = QApplication.activeWindow()
+        if aw is not None and aw is not w:
+            return False
+        key = BRIDGE_KEYS.get(ev.key())
+        mods = ev.modifiers()
+        if key is None or mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+            return False
+        payload = {"key": key, "ctrl": bool(mods & Qt.KeyboardModifier.ControlModifier),
+                   "shift": bool(mods & Qt.KeyboardModifier.ShiftModifier), "repeat": ev.isAutoRepeat()}
+        w.page.runJavaScript("window.__wtwKey && window.__wtwKey(" + json.dumps(payload) + ")")
+        return True
+
+
 HELP_HTML = """
 <p style="margin-top:0"><b>Alla ya v bar</b> &middot; версия <b>@VERSION@</b><br>
 <a href="@GITHUB@">@GITHUB@</a></p>
@@ -444,11 +484,12 @@ HELP_HTML = """
 <tr><td><b>Ctrl + &uarr; / &darr;</b></td><td>громкость выше / ниже</td></tr>
 <tr><td><b>Ctrl + &larr; / &rarr;</b></td><td>сразу предыдущая / следующая передача (после последней архивной включается эфир; в эфире вперёд нельзя)</td></tr>
 <tr><td><b>PageUp / PageDown</b></td><td>предыдущий / следующий канал</td></tr>
+<tr><td><b>Правая кнопка мыши</b> или «Назад» на пульте</td><td>закрыть окно выбора, меню передач, настройки или подтверждение; в полном экране выйти из него</td></tr>
 <tr><td><b>Backspace</b></td><td>окно «категории &ndash; каналы &ndash; передачи» (&larr; &rarr; столбцы, &uarr; &darr; выбор, Enter открыть, Backspace/Esc закрыть)</td></tr>
 <tr><td><b>Пробел</b></td><td>пауза / продолжить</td></tr>
 <tr><td><b>Enter</b> (OK на пульте)</td><td>в полноэкранном режиме пауза / продолжить (когда открыт список передач или окно выбора, подтверждает выбор)</td></tr>
 <tr><td><b>F11</b>, <b>Home</b> (&laquo;Домой&raquo; на пульте) или двойной клик по видео</td><td>полный экран и обратно (<b>Esc</b> тоже выходит)</td></tr>
-<tr><td><b>F2</b> или кнопка &#9881; в шапке</td><td>настройки меню передач (прозрачность, цвета, размер шрифта, высота; есть &laquo;Вернуть умолчания&raquo;)</td></tr>
+<tr><td><b>F2</b> или кнопка &#9881; в шапке</td><td>настройки меню передач (прозрачность, общая и для окна выбора, цвета, размер шрифта, высота; есть &laquo;Вернуть умолчания&raquo;)</td></tr>
 <tr><td><b>Ctrl + +</b> / <b>Ctrl + &minus;</b> / <b>Ctrl + 0</b></td><td>масштаб интерфейса больше / меньше / 100% (также Ctrl + колесо)</td></tr>
 <tr><td><b>Ctrl + B</b></td><td>шкала передачи вкл/выкл</td></tr>
 <tr><td><b>Ctrl + Shift + A</b></td><td>учётные записи и адрес плеера</td></tr>
@@ -504,6 +545,8 @@ class Window(QMainWindow):
         self.diag_done = False
         self.captcha_hint = False
         self.program_title = ""
+        self.page_focused = True
+        self.last_refocus = 0.0
         self.help_dialog = None
         self.profile = None
         self.page = None
@@ -517,6 +560,7 @@ class Window(QMainWindow):
         self.ui_ready = False
         self.apply_ui_state()
         self.view = QWebEngineView(self)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)   # правая кнопка = «Назад»
         self.setCentralWidget(self.view)
         self.statusBar().hide()
 
@@ -543,6 +587,8 @@ class Window(QMainWindow):
         self.focus_timer = QTimer(self)
         self.focus_timer.timeout.connect(self.ensure_focus)
         self.focus_timer.start(1000)
+        self.key_bridge = KeyBridge(self)
+        QApplication.instance().installEventFilter(self.key_bridge)
         self.load_active()
         QTimer.singleShot(1500, lambda: setattr(self, "ui_ready", True))
 
@@ -599,9 +645,11 @@ class Window(QMainWindow):
         page.fullScreenRequested.connect(self.on_fullscreen)
         page.loadFinished.connect(self.on_loaded)
         page.programTitle.connect(self.on_program_title)
+        page.focusState.connect(self.on_page_focus)
         page.command.connect(self.on_page_command)
         self.profile, self.page = profile, page
         self.view.setPage(page)
+        self.page_focused = True
         self.view.setZoomFactor(self.zoom)
         self.program_title = ""
         self.update_window_title()
@@ -654,19 +702,32 @@ class Window(QMainWindow):
         self.set_fullscreen(not self.isFullScreen())
 
     def focus_view(self):
-        """Вернуть клавиатурный фокус странице (после смены режима окна он иногда теряется)."""
+        """Вернуть клавиатурный фокус странице. Простого setFocus мало: Qt считает, что фокус уже у виджета,
+        а Chromium его потерял, поэтому сначала снимаем фокус, потом ставим заново."""
         if self.view is None:
             return
-        self.view.setFocus(Qt.FocusReason.OtherFocusReason)
+        aw = QApplication.activeWindow()
+        if aw is not None and aw is not self:
+            return
+        self.last_refocus = time.time()
+        self.activateWindow()
+        self.view.clearFocus()
+        QTimer.singleShot(60, lambda: self.view.setFocus(Qt.FocusReason.ActiveWindowFocusReason))
         if self.page is not None:
-            self.page.runJavaScript("window.focus()")
+            QTimer.singleShot(120, lambda: self.page.runJavaScript("window.focus()"))
+
+    def on_page_focus(self, focused):
+        self.page_focused = focused
+        if not focused and time.time() - self.last_refocus > 1.5:
+            QTimer.singleShot(100, self.ensure_focus)
 
     def ensure_focus(self):
-        """Раз в секунду: если окно активно, а фокус не у страницы, вернуть его странице."""
+        """Если окно активно, а у страницы нет фокуса (по версии Qt или Chromium), вернуть его."""
         if self.view is None or self.asking or not self.isActiveWindow():
-            return
+            return                      # не отбираем фокус у других окон и программ
         fw = QApplication.focusWidget()
-        if fw is None or not (fw is self.view or self.view.isAncestorOf(fw)):
+        qt_lost = fw is None or not (fw is self.view or self.view.isAncestorOf(fw))
+        if (qt_lost or not self.page_focused) and time.time() - self.last_refocus > 1.5:
             self.focus_view()
 
     def changeEvent(self, e):

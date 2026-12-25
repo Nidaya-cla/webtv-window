@@ -29,8 +29,8 @@
 ### Из готового релиза (рекомендуется)
 
 ```
-wget https://github.com/Nidaya-cla/webtv-window/releases/download/v0.7.0/webtv-window_0.7.0_all.deb
-sudo apt install ./webtv-window_0.7.0_all.deb
+wget https://github.com/Nidaya-cla/webtv-window/releases/download/v0.8.0/webtv-window_0.8.0_all.deb
+sudo apt install ./webtv-window_0.8.0_all.deb
 ```
 
 Все версии: [Releases](https://github.com/Nidaya-cla/webtv-window/releases). Пакет сам подтянет `python3-pyqt6`, `python3-pyqt6.qtwebengine` и `libxcb-cursor0`. Запускайте установку через `sudo`: ярлык на рабочий стол получит тот, кто её запустил.
@@ -79,6 +79,7 @@ sudo apt remove webtv-window
 | `Backspace` или ☰ в шапке | окно «категории - каналы - передачи» |
 | `Ctrl+` `+` / `-` / `0`, `Ctrl`+колесо | масштаб интерфейса |
 | Колесо над видео | громкость |
+| Правая кнопка мыши («Назад» на пульте) | закрыть окно выбора / меню / настройки; в полном экране выйти из него |
 | `Пробел` | пауза / продолжить |
 | `Enter` (OK на пульте) | в полноэкранном режиме пауза / продолжить |
 | `Home` («Домой» на пульте), `F11` | полный экран и обратно |
