@@ -102,13 +102,13 @@
       lastModeAt = Date.now();
       if (OPTS.debug) log('hlsPlayStream', lastMode, maskUrl(url));
       var r = _hps.apply(this, arguments);
-      if (lastMode === 'live') saveLive();
+      if (lastMode === 'live') { saveLive(); histStart(); }
       return r;
     };
     var _cp = window.copyTelecastInfoUnderVideo;
     window.copyTelecastInfoUnderVideo = function (id) {
       var r = _cp.apply(this, arguments);
-      if (lastMode === 'archive' && Date.now() - lastModeAt < 1500) saveArchive(id);
+      if (lastMode === 'archive' && Date.now() - lastModeAt < 1500) { saveArchive(id); histStart(); }
       return r;
     };
     document.addEventListener('click', function (e) {
@@ -346,6 +346,7 @@
   }
 
   window.__wtwOsd = function (t) { osd(t); };
+  window.__wtwBack = function () { onBack({ preventDefault: function () {}, stopPropagation: function () {} }); };
   window.__wtwToggleBar = function () {
     var off = localStorage.getItem(LS_BAR) === '1';
     localStorage.setItem(LS_BAR, off ? '0' : '1');
@@ -562,6 +563,7 @@
       holder.parentNode.insertBefore(d, holder);
       d.addEventListener('click', cmdFn);
     }
+    mk('wtwHistBtn', 'История просмотра (Ctrl+H)', '\u27F2', function () { openHist(); });
     mk('wtwPickBtn', 'Каналы и передачи (Backspace)', '\u2630', function () { openPicker(); });
     mk('wtwNavCfgBtn', 'Настройки меню передач (F2)', '\u2699', function () { openSettings(); });
     mk('wtwHelpBtn', 'Справка (F1)', '?', function () { emit('cmd', 'help'); });
@@ -844,6 +846,128 @@
     if (it && it.getAttribute('data-c') === '1') pickerOpenSelected(true);
   }
 
+  /* ------------------------------------------------------------ история просмотра */
+  var LS_HIST = 'wtw_hist', HIST_MAX = 40, histCur = null, histLastWrite = 0, hist = null;
+  function histGet() { try { return JSON.parse(localStorage.getItem(LS_HIST) || '[]'); } catch (e) { return []; } }
+  function histPut(a) { try { localStorage.setItem(LS_HIST, JSON.stringify(a.slice(0, HIST_MAX))); } catch (e) {} }
+  function histStart() {
+    var d = chanData(), t = Date.now(), a = histGet();
+    histCur = t;
+    a.unshift({ t: t, channelId: String(window.curOpenedChannelId), groupId: String(window.curChannelsGroupId),
+                channelName: d.channelName || '', archiveLen: d.archiveLen || 3, mode: cur.mode,
+                rowId: null, title: '', start: null, stop: null, pos: null });
+    histPut(a);
+  }
+  /* обновлять текущую запись: передача и позиция в ней (чтобы при возврате попасть в то же место) */
+  function histTick() {
+    if (!histCur) return;
+    var a = histGet();
+    if (!a.length || a[0].t !== histCur) return;
+    var e = a[0], p = computeProgram(), changed = false;
+    if (!e.channelName) { var d = chanData(); if (d.channelName) { e.channelName = d.channelName; changed = true; } }
+    if (p) {
+      var pos = Math.max(0, Math.round((p.W - p.prog.start) / 1000));
+      if (e.rowId !== p.prog.id || e.pos == null || Math.abs(pos - e.pos) >= 2) {
+        e.rowId = p.prog.id; e.title = p.prog.title; e.start = p.prog.start; e.stop = p.prog.stop; e.pos = pos; changed = true;
+      }
+    }
+    if (changed && Date.now() - histLastWrite > 1500) {
+      histLastWrite = Date.now();
+      a = a.filter(function (x, i) { return i === 0 || !(x.channelId === e.channelId && x.rowId && x.rowId === e.rowId); });
+      histPut(a);
+    }
+  }
+  function dayKeyOfEpoch(ms) { var d = new Date(ms + tzHours() * 3600e3); return two(d.getUTCDate()) + '-' + two(d.getUTCMonth() + 1); }
+  function histAvailable(e) {
+    if (e.start == null) return true;                                   // известен только канал: эфир
+    return e.start <= Date.now() && e.start > Date.now() - (e.archiveLen || 3) * 864e5;
+  }
+  function histWhen(e) {
+    if (e.start == null) return '';
+    var t = clock(e.start), today = dayKeyOfEpoch(Date.now()), dk = dayKeyOfEpoch(e.start);
+    return dk === today ? t : t + ' ' + dk.replace('-', '.');
+  }
+  function closeHist() { if (hist) { hist.el.remove(); hist = null; } }
+  function renderHist() {
+    var H = hist, curT = histCur;
+    var rows = H.items.map(function (e, i) {
+      var ok = histAvailable(e), sel = i === H.sel;
+      return '<div class="hi" data-i="' + i + '" style="display:flex;gap:1em;padding:.45em .7em;border-radius:.3em;cursor:pointer;white-space:nowrap;overflow:hidden;' +
+        (sel ? 'background:#2563eb;color:#fff;' : '') + (ok ? '' : 'opacity:.4;') + '">' +
+        '<span style="width:3.2em;flex:none;opacity:.8">' + (e.t === curT ? '<span style="color:#4ade80">\u25CF</span> ' : '') + esc(e.channelId) + '</span>' +
+        '<span style="flex:1.2;min-width:0;overflow:hidden;text-overflow:ellipsis">' + esc(e.channelName || '\u2014') + '</span>' +
+        '<span style="flex:2;min-width:0;overflow:hidden;text-overflow:ellipsis">' + esc(e.title || 'эфир') + '</span>' +
+        '<span style="flex:none;width:8.5em;text-align:right;opacity:.85">' + esc(histWhen(e)) + '</span>' +
+        '<span style="flex:none;width:5.5em;text-align:right;opacity:.85">' + (e.pos ? '\u25B6 ' + dur(e.pos * 1000) : '') + '</span></div>';
+    }).join('') || '<div style="padding:1em;opacity:.7">История пока пуста: включите канал или передачу.</div>';
+    H.body.innerHTML = '<div style="padding:.6em .9em;font-weight:700;border-bottom:1px solid #3f3f46">История просмотра' +
+      '<span style="font-weight:400;opacity:.65"> &nbsp; № канала &middot; канал &middot; передача &middot; время &middot; где остановились</span></div>' +
+      '<div class="hlist" style="flex:1;overflow-y:auto;padding:.3em">' + rows + '</div>' +
+      '<div style="padding:.5em .9em;opacity:.65;border-top:1px solid #3f3f46;display:flex;gap:1em"><span style="flex:1">\u2191 \u2193 выбор &middot; Enter вернуться &middot; Esc / «Назад» закрыть</span><span style="color:#fbbf24">' + esc(H.msg || '') + '</span></div>';
+    var cur_ = H.body.querySelector('.hi[style*="2563eb"]');
+    if (cur_) cur_.scrollIntoView({ block: 'nearest' });
+  }
+  function openHist() {
+    if (hist || picker || dlg || sp) return;
+    cancelNav();
+    var el = document.createElement('div');
+    el.style.cssText = 'position:fixed;inset:0;z-index:2147483100;background:rgba(0,0,0,.3);display:flex;align-items:center;justify-content:center';
+    var body = document.createElement('div');
+    body.style.cssText = 'width:80vw;height:70vh;background:' + hexRgba('#18181b', navCfg().opacity / 100) + ';color:#e4e4e7;border-radius:.8vmax;display:flex;flex-direction:column;' +
+      'font:1.15vmax/1.3 sans-serif;box-shadow:0 1vmax 4vmax rgba(0,0,0,.6);overflow:hidden';
+    el.appendChild(body);
+    document.body.appendChild(el);
+    var items = histGet();
+    var first = items.length > 1 ? 1 : 0;                              // 0 = то, что смотрим сейчас; курсор на предыдущем
+    hist = { el: el, body: body, items: items, sel: first, msg: '' };
+    el.addEventListener('click', function (e) {
+      if (e.target === el) return closeHist();
+      var it = e.target.closest && e.target.closest('.hi');
+      if (it) { hist.sel = +it.getAttribute('data-i'); histOpenSelected(); }
+    });
+    renderHist();
+  }
+  function histFlash(m) { if (!hist) return; hist.msg = m; renderHist(); setTimeout(function () { if (hist) { hist.msg = ''; renderHist(); } }, 1800); }
+  function histKey(e) {
+    var H = hist, k = e.key, n = H.items.length;
+    if (k === 'Escape' || k === 'Backspace') { if (!e.repeat) closeHist(); return; }
+    if (k === 'ArrowUp' || k === 'ArrowDown' || k === 'PageUp' || k === 'PageDown' || k === 'Home' || k === 'End') {
+      var d = k === 'ArrowUp' ? -1 : k === 'ArrowDown' ? 1 : k === 'PageUp' ? -6 : k === 'PageDown' ? 6 : 0;
+      H.sel = Math.max(0, Math.min(n - 1, k === 'Home' ? 0 : k === 'End' ? n - 1 : H.sel + d));
+      renderHist();
+      return;
+    }
+    if (k === 'Enter' && !e.repeat) histOpenSelected();
+  }
+  /* вернуться на выбранный канал/передачу и в то же место передачи */
+  function histOpenSelected() {
+    var H = hist, e = H.items[H.sel];
+    if (!e) return;
+    if (!histAvailable(e)) return histFlash('Эта передача уже не в архиве');
+    closeHist();
+    var st = e.rowId && e.start != null
+      ? { mode: 'archive', groupId: e.groupId, channelId: e.channelId, rowId: e.rowId, dayKey: dayKeyOfEpoch(e.start),
+          prStart: clock(e.start), title: e.title, isNow: false }
+      : { mode: 'live', groupId: e.groupId, channelId: e.channelId };
+    navigate(st, null, function (why) {
+      log('history:', why);
+      if (why.indexOf('archive') === 0 && e.pos > 5) seekToPos(e);
+      else if (why === 'program-not-found') osd('Передачи уже нет, включён эфир канала');
+    });
+  }
+  function seekToPos(e) {
+    waitFor(function () {
+      var v = videoEl();
+      return v && hlsObj() && v.readyState > 0 && cur.mode === 'archive' && cur.rowId === e.rowId && playbackWall(v);
+    }, 25000, function (ok) {
+      if (!ok) return;
+      var v = videoEl(), pw = playbackWall(v), m = v.currentTime + (e.start + e.pos * 1000 - pw.W) / 1000, s = v.seekable;
+      if (s && s.length) m = Math.max(s.start(0), Math.min(m, s.end(s.length - 1) - 1));
+      v.currentTime = m;
+      osd('Вернулись на ' + dur(e.pos * 1000) + ' от начала передачи\n' + (e.title || ''));
+    });
+  }
+
   /* ------------------------------------------------------------ настройки наэкранного меню */
   var sp = null;
   function closeSettings() { if (sp) { sp.remove(); sp = null; } }
@@ -984,11 +1108,19 @@
     var t = e.target;
     return !!t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable);
   }
+  var BACK_KEYS = { BrowserBack: 1, GoBack: 1, XF86Back: 1, Back: 1, BrowserBackward: 1 };
   function onKey(e) {
+    if (BACK_KEYS[e.key] && !isTyping(e)) { if (!e.repeat) onBack(e); return; }   // «Назад» на пульте
     if (dlg) return dlgKey(e);
     if (sp) return;
     if (isTyping(e) || e.altKey || e.metaKey) return;
     var k = e.key, c = e.ctrlKey, handled = true, mode = OPTS.updown;
+    if (hist) {
+      if (c) return;
+      histKey(e);
+      e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation();
+      return;
+    }
     if (picker) {
       if (c) return;
       pickerKey(e);
@@ -1024,6 +1156,8 @@
       if (!e.repeat) emit('cmd', 'fs');                              // «Домой» на пульте: полный экран / обычный
     } else if (k === 'F2') {
       openSettings();
+    } else if ((k === 'h' || k === 'H') && c && !e.shiftKey) {
+      openHist();
     } else if (k === 'Backspace') {
       if (!e.repeat) openPicker();
     } else if (k === 'Escape' && nav) {
@@ -1038,6 +1172,7 @@
     e.preventDefault(); e.stopPropagation();
     if (dlg) return closeDlg();
     if (sp) return closeSettings();
+    if (hist) return closeHist();
     if (picker) return closePicker();
     if (nav) return cancelNav(true);
     if (theater) { emit('cmd', 'fs-off'); window.__wtwTheater(false); }
@@ -1049,7 +1184,7 @@
   }
   function onWheel(e) {
     if (e.ctrlKey) { e.preventDefault(); e.stopPropagation(); emit('cmd', e.deltaY < 0 ? 'zoom+' : 'zoom-'); return; }
-    if (picker || dlg || sp) return;
+    if (picker || dlg || sp || hist) return;
     if (!overVideoArea(e.target)) return;      // над списками колесо прокручивает списки
     e.preventDefault(); e.stopPropagation();
     setVolume(e.deltaY < 0 ? 0.05 : -0.05);
@@ -1094,7 +1229,7 @@
     initControls();
     observeEpg();
     if (OPTS.resume) restore();
-    setInterval(function () { updateBar(); updateGroupHl(); injectHelpButton(); injectJump(); wrapLogout(); updateRowStates(); }, 500);
+    setInterval(function () { updateBar(); updateGroupHl(); injectHelpButton(); injectJump(); wrapLogout(); updateRowStates(); histTick(); }, 500);
     window.addEventListener('focus', reportFocus);
     window.addEventListener('blur', reportFocus);
     setInterval(reportFocus, 300);

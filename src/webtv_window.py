@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 GITHUB_URL = "https://github.com/Nidaya-cla/webtv-window"
 APP_TITLE = "Alla ya v bar"
 APP_NAME = "webtv-window"
@@ -59,6 +59,7 @@ from PyQt6.QtWidgets import (
     QListWidget,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QTextBrowser,
     QVBoxLayout,
@@ -447,6 +448,49 @@ BRIDGE_KEYS = {
 }
 
 
+class KeyTestDialog(QDialog):
+    """Показывает коды нажатых кнопок (клавиатура, пульт, мышь): нужно, чтобы настроить нестандартные кнопки."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Проверка клавиш")
+        self.setModal(False)
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(
+            "Нажимайте кнопки пульта, клавиатуры и мыши, пока это окно активно.\n"
+            "Здесь видны коды каждой кнопки (они нужны для настройки). Окно можно закрыть кнопкой ниже."))
+        self.out = QPlainTextEdit()
+        self.out.setReadOnly(True)
+        lay.addWidget(self.out)
+        row = QHBoxLayout()
+        b = QPushButton("Очистить")
+        b.clicked.connect(self.out.clear)
+        row.addWidget(b)
+        b = QPushButton("Закрыть")
+        b.clicked.connect(self.close)
+        row.addWidget(b)
+        lay.addLayout(row)
+        self.resize(760, 420)
+
+    def log(self, text):
+        self.out.appendPlainText(time.strftime("%H:%M:%S  ") + text)
+
+
+def key_description(ev):
+    key = ev.key()
+    try:
+        name = Qt.Key(key).name.replace("Key_", "")
+    except ValueError:
+        name = ""
+    seq = QKeySequence(key).toString()
+    mods = ev.modifiers()
+    mod_names = [n for f, n in ((Qt.KeyboardModifier.ControlModifier, "Ctrl"), (Qt.KeyboardModifier.ShiftModifier, "Shift"),
+                                (Qt.KeyboardModifier.AltModifier, "Alt"), (Qt.KeyboardModifier.MetaModifier, "Meta")) if mods & f]
+    return (f"{seq or name or '?':<14} Qt={name or '-'} (0x{key:x})  скан-код={ev.nativeScanCode()}  "
+            f"vk={ev.nativeVirtualKey()}  текст={ev.text()!r}  модификаторы={'+'.join(mod_names) or '-'}"
+            + ("  [повтор]" if ev.isAutoRepeat() else ""))
+
+
 class KeyBridge(QObject):
     """Если Chromium потерял фокус ввода (после смены режима окна), клавиши управления пересылаются странице
     напрямую через JS, иначе они пропадают до клика мышью."""
@@ -456,9 +500,25 @@ class KeyBridge(QObject):
         self.win = win
 
     def eventFilter(self, obj, ev):
+        w = self.win
+        kt = w.keytest
+        if kt is not None and kt.isVisible() and QApplication.activeWindow() is kt:
+            if ev.type() == QEvent.Type.KeyPress:
+                kt.log(key_description(ev))
+                if w.args.diag:
+                    diag("KEYTEST " + key_description(ev))
+                return True                                     # клавиши показываем, но не исполняем
+            if ev.type() == QEvent.Type.MouseButtonPress:
+                kt.log(f"мышь: кнопка {ev.button().name.replace('Button', '')} (0x{ev.button().value:x})")
+            return False
         if ev.type() != QEvent.Type.KeyPress:
             return False
-        w = self.win
+        # «Назад» с пульта (XF86Back): закрыть окно / выйти из полного экрана, как правая кнопка мыши
+        if ev.key() == Qt.Key.Key_Back.value and not w.asking and w.page is not None:
+            aw = QApplication.activeWindow()
+            if aw is None or aw is w:
+                w.page.runJavaScript("window.__wtwBack && window.__wtwBack()")
+                return True
         if w.page_focused or w.asking or w.page is None:
             return False
         aw = QApplication.activeWindow()
@@ -485,6 +545,8 @@ HELP_HTML = """
 <tr><td><b>Ctrl + &larr; / &rarr;</b></td><td>сразу предыдущая / следующая передача (после последней архивной включается эфир; в эфире вперёд нельзя)</td></tr>
 <tr><td><b>PageUp / PageDown</b></td><td>предыдущий / следующий канал</td></tr>
 <tr><td><b>Правая кнопка мыши</b> или «Назад» на пульте</td><td>закрыть окно выбора, меню передач, настройки или подтверждение; в полном экране выйти из него</td></tr>
+<tr><td><b>Ctrl + H</b> или кнопка &#10226; в шапке</td><td>история просмотра: что смотрели раньше (Enter возвращает на тот же канал, в ту же передачу и в то же место)</td></tr>
+<tr><td><b>Ctrl + Shift + K</b></td><td>проверка клавиш: показывает коды кнопок пульта и мыши</td></tr>
 <tr><td><b>Backspace</b></td><td>окно «категории &ndash; каналы &ndash; передачи» (&larr; &rarr; столбцы, &uarr; &darr; выбор, Enter открыть, Backspace/Esc закрыть)</td></tr>
 <tr><td><b>Пробел</b></td><td>пауза / продолжить</td></tr>
 <tr><td><b>Enter</b> (OK на пульте)</td><td>в полноэкранном режиме пауза / продолжить (когда открыт список передач или окно выбора, подтверждает выбор)</td></tr>
@@ -504,6 +566,7 @@ HELP_HTML = """
 <tr><td><b>Клик по шкале под видео</b></td><td>перемотка в нужное место передачи</td></tr>
 <tr><td><b>Двойной клик по видео</b></td><td>полный экран</td></tr>
 <tr><td><b>&laquo;&#9737;&raquo;/&laquo;К текущей передаче&raquo;</b> над списком передач</td><td>прыжок списка на то, что смотрим</td></tr>
+<tr><td><b>Кнопка &#10226; в шапке</b></td><td>история просмотра</td></tr>
 <tr><td><b>Кнопка &#9776; в шапке</b></td><td>окно «категории &ndash; каналы &ndash; передачи»</td></tr>
 <tr><td><b>Кнопка &laquo;?&raquo; в шапке</b></td><td>эта справка</td></tr>
 <tr><td><b>Кнопка &#9881; в шапке</b></td><td>настройки меню передач</td></tr>
@@ -526,9 +589,14 @@ class HelpDialog(QDialog):
         view.anchorClicked.connect(lambda url: QDesktopServices.openUrl(url))
         view.setHtml(HELP_HTML.replace("@VERSION@", __version__).replace("@GITHUB@", GITHUB_URL))
         lay.addWidget(view)
+        row = QHBoxLayout()
+        kb = QPushButton("Проверка клавиш пульта…")
+        kb.clicked.connect(lambda: parent.show_keytest() if parent is not None else None)
+        row.addWidget(kb)
         b = QPushButton("Закрыть")
         b.clicked.connect(self.close)
-        lay.addWidget(b)
+        row.addWidget(b)
+        lay.addLayout(row)
         self.resize(640, 560)
 
 
@@ -547,6 +615,7 @@ class Window(QMainWindow):
         self.program_title = ""
         self.page_focused = True
         self.last_refocus = 0.0
+        self.keytest = None
         self.help_dialog = None
         self.profile = None
         self.page = None
@@ -575,6 +644,7 @@ class Window(QMainWindow):
         QShortcut(QKeySequence("Ctrl+0"), self, activated=lambda: self.change_zoom(reset=True))
         QShortcut(QKeySequence("Ctrl+B"), self, activated=self.toggle_program_bar)
         QShortcut(QKeySequence("F1"), self, activated=self.show_help)
+        QShortcut(QKeySequence("Ctrl+Shift+K"), self, activated=self.show_keytest)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
 
         if not self.start_url or not self.cfg["accounts"]:
@@ -836,6 +906,13 @@ class Window(QMainWindow):
         elif cmd == "logout":
             # пользователь вышел (после подтверждения): дать выбрать учётную запись
             QTimer.singleShot(300, self.manage_accounts)
+
+    def show_keytest(self):
+        if self.keytest is None:
+            self.keytest = KeyTestDialog(self)
+        self.keytest.show()
+        self.keytest.raise_()
+        self.keytest.activateWindow()
 
     def show_help(self):
         if self.help_dialog is None:
